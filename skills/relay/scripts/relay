@@ -1,0 +1,601 @@
+#!/usr/bin/env bash
+# relay: run an implement <-> review loop between two agents in herdr-core
+# terminals. State lives in <repo>/.relay/. Needs bash 3.2+, git, hc and jq.
+# See ../SKILL.md for who runs which command and ../README.md for the rest.
+
+set -u
+
+SKILL_DIR=$(cd "$(dirname "$0")/.." && pwd)
+ME=${HC_TERMINAL_ID:-}
+
+# A setting comes from the environment, else from the user's config file, else
+# from the default here. The file holds KEY=value lines. It is read as text
+# and never run.
+CONF=${XDG_CONFIG_HOME:-${HOME:-}/.config}/relay/config
+conf() { # <KEY> <default>
+  local v=${!1:-}
+  if [ -z "$v" ] && [ -r "$CONF" ]; then
+    v=$(sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | sed -E 's/[[:space:]]+$//' | tail -1)
+    case $v in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
+  fi
+  printf '%s' "${v:-$2}"
+}
+num() { case $1 in '' | *[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }   # a whole number, else the default
+
+MAX=$(num "$(conf RELAY_MAX_ROUNDS 5)" 5)           # review rounds before the loop gives up
+TIMEOUT=$(num "$(conf RELAY_TIMEOUT 3600)" 3600)    # seconds one `relay review` call waits
+GRACE=$(num "$(conf RELAY_GRACE 30)" 30)            # seconds an idle reviewer gets before a re-ask
+BOOT=$(num "$(conf RELAY_BOOT_WAIT 60)" 60)         # seconds `start` gives a new or busy implementer to become free
+POLL=$(conf RELAY_POLL 3)                           # seconds between looks at the review file
+case $POLL in '' | *[!0-9.]*) POLL=3 ;; esac
+IMPL_CMD=$(conf RELAY_IMPL_CMD 'claude')
+REVIEW_CMD=$(conf RELAY_REVIEW_CMD 'codex --no-daemon -s workspace-write')   # hc needs codex to run with --no-daemon
+RUN_SHELL=$(conf RELAY_SHELL "${SHELL:-/bin/sh}")   # agents start through it as a login shell, to get the user's PATH
+IMPL_TAB=$(conf RELAY_IMPL_TAB 'implement|build')   # tab names that mean each role (regex, any case)
+REVIEW_TAB=$(conf RELAY_REVIEW_TAB 'review')
+APP_DOC=$(conf RELAY_APP_DOC herdr-app)             # where the herdr app keeps spaces and tabs
+
+say()  { echo "relay: $*"; }
+die()  { echo "relay: $*" >&2; exit 2; }
+log()  { [ -d "${D:-/nonexistent}" ] && printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$D/log"; return 0; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found on PATH"; }
+
+repo() {
+  R=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+  D=$R/.relay
+}
+
+# The cap and timeout chosen at handoff hold in every tab, whatever its
+# environment. A variable set in this process still wins.
+load_cfg() {
+  [ -n "${RELAY_MAX_ROUNDS:-}" ] || { [ -s "$D/max" ] && MAX=$(num "$(cat "$D/max")" "$MAX"); }
+  [ -n "${RELAY_TIMEOUT:-}" ] || { [ -s "$D/timeout" ] && TIMEOUT=$(num "$(cat "$D/timeout")" "$TIMEOUT"); }
+  return 0
+}
+
+# ---- hc helpers -----------------------------------------------------------
+
+# One word for a terminal: working idle done blocked error none (no status
+# reported) or gone (finished or unknown).
+tstatus() {
+  local j
+  j=$(hc get "$1" --json 2>/dev/null) || { echo gone; return; }
+  printf '%s' "$j" | jq -r 'if .state != "live" then "gone" else (.status.state // "none") end' 2>/dev/null || echo gone
+}
+
+# What a blocked or busy terminal says about itself, e.g. "(permission: trust this folder)".
+tmsg() { hc get "$1" --json 2>/dev/null | jq -r '[.status.kind, .status.msg] | map(select(. != null and . != "")) | if length > 0 then "(" + join(": ") + ")" else empty end' 2>/dev/null; }
+
+taddr() { hc get "$1" --json 2>/dev/null | jq -r '.address // empty' 2>/dev/null; }   # name -> t7
+
+api() { printf '%s\n' "$1" | hc connect 2>/dev/null; }
+
+# Type text into a terminal as the person would, with no <hc from> tag, so a
+# leading slash command still fires.
+type_as_user() { env -u HC_TERMINAL_ID -u HC_SCOPE hc send "$1" "$2" >/dev/null 2>&1; }
+
+# 0 once the terminal is idle or done. 2 at once when waiting cannot help: it
+# sits at a prompt only a person can answer, or it is gone. 1 when it is still
+# not free at the deadline.
+wait_ready() { # <terminal> <deadline, a value of $SECONDS>
+  local s
+  while :; do
+    s=$(tstatus "$1")
+    case $s in idle | done) return 0 ;; blocked | gone | error) return 2 ;; esac
+    [ "$SECONDS" -lt "$2" ] || return 1
+    sleep 2
+  done
+}
+
+# ---- the app's tabs -------------------------------------------------------
+
+JQ_TERMS='def terms: [.. | objects | .content?.terminal? | strings];'
+
+doc_value() { api "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"doc.get\",\"params\":{\"name\":\"$APP_DOC\"}}" | jq -c '.result.value // empty' 2>/dev/null; }
+
+my_tab() { # name of the tab this terminal sits in
+  [ -n "$ME" ] || return 0
+  doc_value | jq -r --arg me "$ME" "$JQ_TERMS"'
+    first(.spaces[]?.tabs[]? | select(terms | index($me)) | .name) // empty' 2>/dev/null
+}
+
+sibling_tabs() { # "address<TAB>tab name" for the other tabs of my space
+  [ -n "$ME" ] || return 0
+  doc_value | jq -r --arg me "$ME" "$JQ_TERMS"'
+    first(.spaces[]? | select(any(.tabs[]?; terms | index($me)))) | .tabs[]
+    | .name as $n | terms[] | select(. != $me) | "\(.)\t\($n)"' 2>/dev/null
+}
+
+# A live terminal in a sibling tab whose name matches the role. A tab carrying
+# this feature's token (#42) wins; a tab with no token at all is a shared role
+# tab and comes second; a tab for another issue is never taken.
+find_tab() { # <role regex>
+  local a n own="" shared=""
+  while IFS=$'\t' read -r a n; do
+    [ -n "$a" ] || continue
+    printf '%s' "$n" | grep -qiE "$1" || continue
+    [ "$(tstatus "$a")" = gone ] && continue
+    if [ -n "$TOKEN" ] && printf '%s' "$n" | grep -qE "${TOKEN}([^0-9]|\$)"; then own=$a
+    elif ! printf '%s' "$n" | grep -qE '#[0-9]+'; then shared=$a
+    fi
+  done <<EOF
+$(sibling_tabs)
+EOF
+  echo "${own:-$shared}"
+}
+
+newid() { { uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$$RANDOM$RANDOM$RANDOM"; } | tr -d '\n-' | tr 'A-F' 'a-f'; }
+
+add_tab() { # <terminal> <tab name>: put it in a new tab of my space
+  local try=0 r ver val new tid pid req a
+  [ -n "$ME" ] || return 1
+  a=$(taddr "$1"); [ -n "$a" ] || return 1    # the app refers to terminals by address
+  set -- "$a" "$2"
+  while [ "$try" -lt 3 ]; do
+    r=$(api "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"doc.get\",\"params\":{\"name\":\"$APP_DOC\"}}") || return 1
+    ver=$(printf '%s' "$r" | jq -r '.result.version // empty') || return 1
+    val=$(printf '%s' "$r" | jq -c '.result.value // empty') || return 1
+    [ -n "$ver" ] && [ -n "$val" ] || return 1
+    tid=tb$(newid); pid=p$(newid)
+    new=$(printf '%s' "$val" | jq -c --arg me "$ME" --arg a "$1" --arg n "$2" --arg tid "$tid" --arg pid "$pid" "$JQ_TERMS"'
+      (.spaces | map(any(.tabs[]?; terms | index($me))) | index(true)) as $i
+      | if $i == null then error("no space") else
+          .spaces[$i].tabs += [{id: $tid, name: $n,
+            root: {children: [{content: {terminal: $a}, id: $pid, type: "block"}], id: $tid, type: "row"}}]
+        end' 2>/dev/null) || return 1
+    req=$(jq -cn --argjson v "$new" --argjson ver "$ver" --arg d "$APP_DOC" \
+      '{jsonrpc: "2.0", id: 1, method: "doc.set", params: {name: $d, value: $v, version: $ver}}') || return 1
+    api "$req" | jq -e '.result.version' >/dev/null 2>&1 && return 0
+    try=$((try + 1))
+  done
+  return 1
+}
+
+# Which terminals serve this feature: a flag, else a sibling tab named for
+# the role, else a terminal an earlier handoff started. Leaves IMPL or REV
+# empty when there is none.
+resolve() {
+  MYTAB=$(my_tab)
+  TOKEN=$(printf '%s' "$MYTAB" | grep -oE '#[0-9]+' | head -1)
+  # Folder name, a hash of the full path so that two repositories with alike
+  # names never share agents, then the feature number.
+  SLUG=$(basename "$R" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | cut -c1-12)-$(printf '%s' "$R" | cksum | awk '{ printf "%04x", $1 % 65536 }')$(printf '%s' "$TOKEN" | tr '#' '-' | cut -c1-7)
+  PREFIX=$(printf '%s' "$MYTAB" | sed -E 's/[[:space:]]*[-:|]*[[:space:]]*[Dd]esign[[:space:]]*$//')
+  [ -n "$IMPL" ] || IMPL=$(find_tab "$IMPL_TAB")
+  [ -n "$REV" ] || REV=$(find_tab "$REVIEW_TAB")
+  [ -n "$IMPL" ] || { [ "$(tstatus "relay-$SLUG-impl")" = gone ] || IMPL=relay-$SLUG-impl; }
+  [ -n "$REV" ] || { [ "$(tstatus "relay-$SLUG-review")" = gone ] || REV=relay-$SLUG-review; }
+}
+
+# ---- rounds ---------------------------------------------------------------
+
+latest_round() {
+  local n=0 f b
+  for f in "$D"/round-*.sent; do
+    [ -e "$f" ] || continue
+    b=${f##*/round-}; b=${b%.sent}
+    case $b in '' | *[!0-9]*) continue ;; esac
+    [ "$b" -gt "$n" ] && n=$b
+  done
+  echo "$n"
+}
+
+# PASS or FAIL when the last non-blank line of a review says so, else nothing.
+verdict() {
+  [ -s "$1" ] || return 0
+  awk 'NF { l = $0 } END { print l }' "$1" | tr -d '*`\r' |
+    sed -E 's/^[[:space:]#>]+//; s/[[:space:].]+$//' |
+    sed -n -E 's/^VERDICT: (PASS|FAIL)$/\1/p'
+}
+
+ask_reviewer() { # <round> [again]
+  local n=$1 base msg prev=$(($1 - 1))
+  base=$(cut -c1-12 "$D/base")
+  msg="relay review, round $n of $MAX. Follow .relay/REVIEWER.md. The spec is .relay/GOAL.md and the change is everything since commit $base, uncommitted and untracked files included."
+  [ "$n" -gt 1 ] && msg="$msg The implementer's reply to round $prev is .relay/response-$prev.md."
+  msg="$msg Write the review to .relay/review-$n.md and end it with the line VERDICT: PASS or VERDICT: FAIL."
+  [ "${2:-}" = again ] && msg="Reminder, .relay/review-$n.md still has no final VERDICT line. $msg"
+  hc send "$REV" "$msg" >/dev/null 2>&1
+}
+
+# Wait until review-N.md carries a verdict. Never opens a round. Sets WHY and
+# returns 4 when the reviewer cannot finish without a person.
+wait_verdict() {
+  local n=$1 f="$D/review-$1.md" t0=$SECONDS idle="" s
+  WHY=""
+  while :; do
+    [ -n "$(verdict "$f")" ] && return 0
+    s=$(tstatus "$REV")
+    if [ $((SECONDS - t0)) -ge "$TIMEOUT" ]; then
+      case $s in
+        blocked) WHY="reviewer $REV is blocked on a prompt only a person can answer $(tmsg "$REV")" ;;
+        working) WHY="reviewer $REV is still working after ${TIMEOUT}s" ;;
+        *) WHY="reviewer $REV is $s and wrote no verdict in ${TIMEOUT}s" ;;
+      esac
+      return 4
+    fi
+    case $s in
+      working) idle=""; hc wait --timeout 30 "$REV" >/dev/null 2>&1 || sleep 5 ;;
+      idle | done)
+        [ -n "$idle" ] || idle=$SECONDS
+        if [ $((SECONDS - idle)) -ge "$GRACE" ]; then
+          # Only one waiter may re-ask, and only once per round.
+          if (set -o noclobber; : >"$D/round-$n.reasked") 2>/dev/null; then
+            log "round $n: reviewer idle without a verdict, asking again"
+            ask_reviewer "$n" again; idle=""
+          elif [ $((SECONDS - idle)) -ge $((GRACE * 4)) ]; then
+            WHY="reviewer $REV finished twice without writing a verdict to .relay/review-$n.md"
+            return 4
+          fi
+        fi
+        sleep "$POLL" ;;
+      gone) WHY="reviewer terminal $REV is gone"; return 4 ;;
+      *) idle=""; sleep "$POLL" ;;   # blocked, error, none: a person may fix it before the timeout
+    esac
+  done
+}
+
+report() { # <round>: print the review and the next step; exit 0 or 3
+  local n=$1 v
+  v=$(verdict "$D/review-$n.md")
+  log "round $n: VERDICT $v"
+  echo "relay: round $n of $MAX, VERDICT: $v"
+  echo "----- .relay/review-$n.md -----"
+  cat "$D/review-$n.md"
+  echo "-----"
+  if [ "$v" = PASS ]; then
+    echo "relay: the review passed. The loop is complete. Give the user your final report."
+    exit 0
+  fi
+  if [ "$n" -ge "$MAX" ]; then
+    echo "relay: round cap reached ($MAX rounds, still FAIL). Do not ask for another review. Tell the user what is still open and stop."
+    exit 3
+  fi
+  echo "relay: next: check each BLOCKER against the code, fix it or rebut it, write .relay/response-$n.md, rerun the verification commands, then run relay review again."
+  exit 0
+}
+
+# ---- commands -------------------------------------------------------------
+
+cmd_start() {
+  local kick=1 create=1 f ts name made="" impl rev
+  IMPL=""; REV=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --implementer) IMPL=${2:-}; shift 2 || die "--implementer needs a terminal" ;;
+      --reviewer) REV=${2:-}; shift 2 || die "--reviewer needs a terminal" ;;
+      --no-kick) kick=0; shift ;;
+      --no-create) create=0; shift ;;
+      *) die "start: unknown option $1" ;;
+    esac
+  done
+  need hc; need jq; repo
+  [ -s "$D/GOAL.md" ] || die "write the spec to $D/GOAL.md first"
+  git -C "$R" rev-parse --verify -q HEAD >/dev/null || die "the repository has no commit to use as a base"
+
+  f=$(git -C "$R" rev-parse --git-path info/exclude)
+  case $f in /*) ;; *) f=$R/$f ;; esac
+  mkdir -p "$(dirname "$f")"
+  grep -qxF '.relay/' "$f" 2>/dev/null || echo '.relay/' >>"$f"
+
+  # A new handoff starts at round 1. Earlier rounds are kept under history/.
+  ts=$(date '+%Y%m%d-%H%M%S')
+  for f in "$D"/round-*.sent "$D"/round-*.reasked "$D"/review-*.md "$D"/response-*.md; do
+    [ -e "$f" ] || continue
+    mkdir -p "$D/history/$ts" && mv "$f" "$D/history/$ts/"
+  done
+  rm -f "$D/paused" "$D/needs-human" "$D/stopped" "$D/session"
+  git -C "$R" rev-parse HEAD >"$D/base"
+  echo "$MAX" >"$D/max"; echo "$TIMEOUT" >"$D/timeout"
+  cp "$SKILL_DIR/reviewer-brief.md" "$D/REVIEWER.md"
+  log "start: base $(cut -c1-12 "$D/base"), cap $MAX"
+
+  # Use the terminals this feature already has. Start the missing ones.
+  resolve; impl=$IMPL; rev=$REV
+  if [ -z "$impl" ] && [ "$create" = 1 ]; then
+    name=relay-$SLUG-impl
+    hc run --bg --no-parent --name "$name" --cwd "$R" -- "$RUN_SHELL" -lic "exec $IMPL_CMD" >/dev/null 2>&1 ||
+      die "could not start the implementer ($IMPL_CMD). Run relay doctor"
+    impl=$name; made="$made implementer"
+    add_tab "$impl" "${PREFIX:+$PREFIX - }Implement" || say "note: $impl is running but could not be placed in a tab (hc attach $impl)"
+  fi
+  if [ -z "$rev" ] && [ "$create" = 1 ]; then
+    name=relay-$SLUG-review
+    hc run --bg --no-parent --name "$name" --cwd "$R" -- "$RUN_SHELL" -lic "exec $REVIEW_CMD" >/dev/null 2>&1 ||
+      die "could not start the reviewer ($REVIEW_CMD). Run relay doctor"
+    rev=$name; made="$made reviewer"
+    add_tab "$rev" "${PREFIX:+$PREFIX - }Review" || say "note: $rev is running but could not be placed in a tab (hc attach $rev)"
+  fi
+  [ -n "$impl" ] || die "no implementer terminal: name a tab Implement, or pass --implementer <terminal>"
+  [ -n "$rev" ] || die "no reviewer terminal: name a tab Review, or pass --reviewer <terminal>"
+  [ "$(tstatus "$impl")" != gone ] || die "implementer terminal $impl is not live. If relay just started it, its command failed ($IMPL_CMD): run relay doctor"
+  [ "$(tstatus "$rev")" != gone ] || die "reviewer terminal $rev is not live. If relay just started it, its command failed ($REVIEW_CMD): run relay doctor"
+  impl=$(taddr "$impl"); rev=$(taddr "$rev")
+  [ "$impl" != "$rev" ] || die "implementer and reviewer are the same terminal ($impl)"
+  [ "$impl" != "$ME" ] && [ "$rev" != "$ME" ] || die "this terminal cannot be its own implementer or reviewer"
+  echo "$impl" >"$D/implementer"; echo "$rev" >"$D/reviewer"
+  log "start: implementer $impl, reviewer $rev${made:+, started:$made}"
+
+  say "spec .relay/GOAL.md, base $(cut -c1-12 "$D/base"), cap $MAX rounds"
+  # New agents need a moment to boot. The whole wait stays well under the two
+  # minutes Claude Code gives one command.
+  local by=$((SECONDS + BOOT)) soon s
+  case $made in *implementer*) wait_ready "$impl" "$by" ;; esac
+  case $made in *reviewer*)
+    soon=$((SECONDS + 15)); [ "$soon" -lt "$by" ] || soon=$by
+    wait_ready "$rev" "$soon" ;;
+  esac
+  case $(tstatus "$rev") in none | blocked)
+    say "note: reviewer $rev is not ready ($(tstatus "$rev")). It may be showing a first-run prompt such as a trust question: open its tab and answer it. The first review waits for that." ;;
+  esac
+  say "implementer $impl ($(tstatus "$impl")), reviewer $rev ($(tstatus "$rev"))${made:+, started now:$made}"
+  [ -z "$(git -C "$R" status --porcelain 2>/dev/null)" ] ||
+    say "note: the working tree already has uncommitted changes; the reviewer will see them as part of this change"
+
+  [ "$kick" = 1 ] || { say "not kicked (--no-kick). To start: type /relay build in the implement tab"; return 0; }
+  if ! wait_ready "$impl" "$by"; then
+    s=$(tstatus "$impl")
+    case $s in
+      blocked) die "implementer $impl is waiting on a prompt only a person can answer $(tmsg "$impl"). Nothing was typed into it. Answer it in its tab, then run relay start again" ;;
+      none) die "implementer $impl reports no status to hc, so relay cannot tell when it is free. Nothing was typed into it. Look at its tab: it may still be starting. Then run relay start again. If this agent never reports status, type /relay build in its tab yourself" ;;
+      *) die "implementer $impl is not free ($s). Nothing was typed into it. When it is idle, run relay start again" ;;
+    esac
+  fi
+  type_as_user "$impl" "/relay build" || die "could not type into $impl. Type /relay build there yourself"
+  # The kick has landed once the implementer claims the loop.
+  local t=0
+  while [ "$t" -lt 45 ] && [ ! -s "$D/session" ]; do sleep 3; t=$((t + 3)); done
+  if [ -s "$D/session" ]; then say "kicked: $impl has claimed the loop and is working. Nothing more to type."
+  else say "kick typed into $impl, but it has not claimed the loop after 45s. Look at its tab."; fi
+}
+
+cmd_claim() {
+  repo; load_cfg
+  [ -s "$D/GOAL.md" ] || die "no .relay/GOAL.md here. The design tab runs /relay handoff first"
+  [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || die "claim must run inside a Claude Code session"
+  echo "$CLAUDE_CODE_SESSION_ID" >"$D/session"
+  [ -z "$ME" ] || echo "$ME" >"$D/implementer"
+  rm -f "$D/paused" "$D/needs-human" "$D/stopped"
+  log "claim: session $CLAUDE_CODE_SESSION_ID${ME:+ in $ME}"
+  cmd_status
+}
+
+cmd_review() {
+  local n v prev
+  need hc; need jq; repo; load_cfg
+  [ -s "$D/GOAL.md" ] && [ -s "$D/base" ] || die "no loop here. The design tab runs /relay handoff first"
+  REV=$(cat "$D/reviewer" 2>/dev/null)
+  [ -n "$REV" ] || die "no reviewer recorded. Run relay start from the design tab"
+  rm -f "$D/needs-human" "$D/paused"
+
+  n=$(latest_round)
+  v=""; [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
+  if [ "$n" -gt 0 ] && [ -z "$v" ]; then
+    say "round $n is already with the reviewer. Waiting for its verdict, no new round opened."
+  elif [ "$v" = PASS ]; then
+    report "$n"
+  else
+    [ "$n" -lt "$MAX" ] || report "$n"      # FAIL at the cap: say so again, exit 3
+    prev=$n; n=$((n + 1))
+    [ "$prev" -eq 0 ] || [ -s "$D/response-$prev.md" ] ||
+      die "write .relay/response-$prev.md first: one line per finding of round $prev, fixed (how) or disputed (why)"
+    [ "$(tstatus "$REV")" != gone ] || die "reviewer terminal $REV is gone. Run relay start from the design tab"
+    # Type only into a reviewer that says it is free. While it is busy, the
+    # request waits, so that it starts a turn of its own. While it sits at a
+    # prompt, or reports nothing, the request waits too: typing there could
+    # answer a question that is the person's to answer.
+    local t0=$SECONDS s
+    while :; do
+      s=$(tstatus "$REV")
+      case $s in idle | done) break ;; esac
+      if [ "$s" = gone ] || [ $((SECONDS - t0)) -ge "$TIMEOUT" ]; then
+        case $s in
+          gone) WHY="reviewer terminal $REV is gone" ;;
+          blocked) WHY="reviewer $REV is blocked on a prompt only a person can answer $(tmsg "$REV")" ;;
+          working) WHY="reviewer $REV is still busy with something else after ${TIMEOUT}s" ;;
+          none) WHY="reviewer $REV reports no status to hc, so relay will not type into it. It may be showing a first-run prompt such as a trust question" ;;
+          *) WHY="reviewer $REV is in state $s" ;;
+        esac
+        echo "$WHY" >"$D/needs-human"; log "round $n: not sent, $WHY"
+        say "round $n was not sent: $WHY."
+        say "A person needs to look at the review tab. Tell the user in one line and stop. Running relay review again tries again."
+        exit 4
+      fi
+      if [ "$s" = working ]; then hc wait --timeout 30 "$REV" >/dev/null 2>&1 || sleep 5; else sleep "$POLL"; fi
+    done
+    # Creating the marker is the claim on round N. A second caller that loses
+    # this race only waits.
+    if ! (set -o noclobber; : >"$D/round-$n.sent") 2>/dev/null; then
+      say "round $n is already with the reviewer. Waiting for its verdict, no new round opened."
+    elif ! ask_reviewer "$n"; then
+      rm -f "$D/round-$n.sent"
+      WHY="could not type the request into reviewer $REV ($(tstatus "$REV") $(tmsg "$REV"))"
+      echo "$WHY" >"$D/needs-human"; log "round $n: $WHY"
+      say "$WHY. A person needs to look at the review tab. Run relay review again afterwards."
+      exit 4
+    else
+      log "round $n: sent to $REV"
+      say "round $n of $MAX sent to reviewer $REV. Waiting for its verdict."
+    fi
+  fi
+
+  if wait_verdict "$n"; then report "$n"; fi
+  echo "$WHY" >"$D/needs-human"; log "round $n: $WHY"
+  say "no verdict for round $n: $WHY."
+  say "A person needs to look at the review tab. Tell the user in one line and stop. Running relay review again keeps waiting on the same round."
+  exit 4
+}
+
+# Stop hook. Lets the session that claimed the loop stop only when the loop is
+# finished, parked, or still waiting on a review. Any error lets it stop.
+cmd_gate() {
+  local in sid cwd n v
+  in=$(cat) || exit 0
+  command -v jq >/dev/null 2>&1 || exit 0
+  sid=$(printf '%s' "$in" | jq -r '.session_id // empty' 2>/dev/null) || exit 0
+  cwd=$(printf '%s' "$in" | jq -r '.cwd // empty' 2>/dev/null) || exit 0
+  [ -n "$sid" ] && [ -n "$cwd" ] || exit 0
+  R=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || exit 0
+  D=$R/.relay
+  [ -s "$D/session" ] && [ "$(cat "$D/session" 2>/dev/null)" = "$sid" ] || exit 0
+  load_cfg
+  [ -e "$D/stopped" ] || [ -e "$D/paused" ] || [ -e "$D/needs-human" ] && exit 0
+  # A review still running in the background will start the next turn itself.
+  printf '%s' "$in" | jq -e '[.background_tasks[]? | select(.status == "running" and ((.command // "") | test("relay\"? +review")))] | length > 0' >/dev/null 2>&1 && exit 0
+  n=$(latest_round) || exit 0
+  if [ "$n" -eq 0 ]; then
+    echo "relay: the loop is not finished. No review has been requested yet. Finish the work in .relay/GOAL.md, run its verification commands, then run relay review with run_in_background set and end your turn. To ask the user something only they can decide, run relay pause \"<question>\" first." >&2
+    exit 2
+  fi
+  v=$(verdict "$D/review-$n.md") || exit 0
+  case $v in
+    PASS) exit 0 ;;
+    FAIL)
+      [ "$n" -ge "$MAX" ] && exit 0
+      echo "relay: the loop is not finished. Round $n is VERDICT: FAIL. Fix or rebut every BLOCKER in .relay/review-$n.md, write .relay/response-$n.md, rerun the verification commands, then run relay review with run_in_background set and end your turn." >&2
+      exit 2 ;;
+    *)
+      echo "relay: round $n is with the reviewer but nothing is waiting for it. Run relay review with run_in_background set and end your turn. It opens no new round." >&2
+      exit 2 ;;
+  esac
+}
+
+# UserPromptSubmit hook: a person typing into the claimed session ends a pause.
+cmd_unpause() {
+  local in sid cwd
+  in=$(cat) || exit 0
+  sid=$(printf '%s' "$in" | jq -r '.session_id // empty' 2>/dev/null) || exit 0
+  cwd=$(printf '%s' "$in" | jq -r '.cwd // empty' 2>/dev/null) || exit 0
+  [ -n "$sid" ] && [ -n "$cwd" ] || exit 0
+  R=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || exit 0
+  D=$R/.relay
+  [ "$(cat "$D/session" 2>/dev/null)" = "$sid" ] || exit 0
+  [ -e "$D/paused" ] && { rm -f "$D/paused"; log "pause ended by a prompt"; }
+  exit 0
+}
+
+cmd_pause() {
+  repo; [ -d "$D" ] || die "no loop here"
+  [ -n "${1:-}" ] || die "pause needs the question for the user"
+  printf '%s\n' "$*" >"$D/paused"; log "paused: $*"
+  say "paused. Ask the user this and stop: $*"
+  say "The loop resumes when they answer in this tab."
+}
+
+cmd_stop() {
+  repo; [ -d "$D" ] || die "no loop here"
+  : >"$D/stopped"; rm -f "$D/session" "$D/paused"; log "stopped"
+  say "loop released. Nothing holds this session any more. Reviews so far stay in .relay/."
+}
+
+cmd_status() {
+  local n v t
+  repo; [ -d "$D" ] || die "no loop here (no .relay/ in $R)"
+  load_cfg
+  n=$(latest_round); v=""
+  [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
+  say "repo $R, base $(cut -c1-12 "$D/base" 2>/dev/null)"
+  if [ "$n" -eq 0 ]; then say "round 0 of $MAX: no review requested yet"
+  else say "round $n of $MAX: ${v:-waiting for the reviewer}"; fi
+  for t in implementer reviewer; do
+    [ -s "$D/$t" ] && say "$t $(cat "$D/$t") ($(tstatus "$(cat "$D/$t")"))"
+  done
+  [ -e "$D/paused" ] && say "paused: $(cat "$D/paused")"
+  [ -e "$D/needs-human" ] && say "needs a person: $(cat "$D/needs-human")"
+  [ -e "$D/stopped" ] && say "stopped"
+  return 0
+}
+
+# Read-only preview of what `start` would use from this tab.
+cmd_who() {
+  need hc; need jq; repo
+  IMPL=""; REV=""; resolve
+  say "this tab: ${MYTAB:-not in a herdr app tab}${TOKEN:+, feature $TOKEN}"
+  if [ -n "$IMPL" ]; then say "implementer: $(taddr "$IMPL") ($(tstatus "$IMPL")), already running"
+  else say "implementer: none yet. start would run: $IMPL_CMD"; fi
+  if [ -n "$REV" ]; then say "reviewer: $(taddr "$REV") ($(tstatus "$REV")), already running"
+  else say "reviewer: none yet. start would run: $REVIEW_CMD"; fi
+}
+
+cmd_tab() { # put any hc terminal in a new tab of this terminal's space
+  need hc; need jq
+  [ $# -ge 2 ] || die "usage: relay tab <terminal> <tab name>"
+  local t=$1; shift
+  [ "$(tstatus "$t")" != gone ] || die "terminal $t is not live"
+  add_tab "$t" "$*" || die "could not add the tab (is this terminal in a herdr app tab?)"
+  say "$t is now in the tab \"$*\""
+}
+
+# ---- doctor ---------------------------------------------------------------
+
+BAD=0
+ok()   { echo "  ok    $*"; }
+warn() { echo "  warn  $*"; }
+bad()  { echo "  FAIL  $*"; BAD=1; }
+
+# 0 when the program of a command line is found the way `start` runs it:
+# from the core's environment, through the login shell.
+launches() {
+  hc exec -- "$RUN_SHELL" -lic "command -v ${1%% *} >/dev/null 2>&1 && echo RELAY_FOUND_OK" 2>/dev/null | grep -q RELAY_FOUND_OK
+}
+
+# Checks this machine and this tab. Starts no agent and changes nothing.
+cmd_doctor() {
+  local c s t
+  say "checking this setup"
+  for c in git jq hc; do
+    if command -v "$c" >/dev/null 2>&1; then ok "$c: $(command -v "$c")"; else bad "$c is not on PATH"; fi
+  done
+  command -v hc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || { say "not ready: fix the FAIL lines above"; exit 2; }
+  if hc ls >/dev/null 2>&1; then ok "the hc core answers ($(hc --version 2>/dev/null | head -1))"
+  else bad "the hc core does not answer: try hc server status"; fi
+
+  if [ -z "$ME" ]; then
+    warn "not inside an hc terminal (HC_TERMINAL_ID is unset): run /relay from a tab that hc runs"
+  else
+    s=$(tstatus "$ME")
+    case $s in
+      gone) bad "hc does not know this terminal ($ME)" ;;
+      none)
+        if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+          bad "this Claude Code session reports no status to hc, so relay cannot tell when an agent is free (README: status reports)"
+        else
+          warn "terminal $ME reports no status, which is normal for a plain shell. Run this check from Claude Code to test its status reports"
+        fi ;;
+      *) ok "terminal $ME reports status to hc ($s)" ;;
+    esac
+    t=$(my_tab)
+    if [ -n "$t" ]; then ok "herdr app tab: \"$t\""
+    else warn "this terminal is in no herdr app tab (document $APP_DOC): agents that relay starts get no tab, open them with hc attach"; fi
+  fi
+
+  for c in "$IMPL_CMD" "$REVIEW_CMD"; do
+    if launches "$c"; then ok "starts: $c"
+    else bad "${c%% *} was not found by $RUN_SHELL -lic, which is how relay would start: $c"; fi
+  done
+
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then ok "git repository: $(git rev-parse --show-toplevel)"
+  else warn "this folder is not in a git repository: run /relay handoff from the project"; fi
+  if [ -r "$CONF" ]; then ok "config: $CONF"; else ok "config: none at $CONF, using the defaults"; fi
+  [ "$(cd "$SKILL_DIR" && pwd -P)" = "$(cd "${HOME:-/}/.claude/skills/relay" 2>/dev/null && pwd -P)" ] ||
+    warn "the skill is at $SKILL_DIR, not ~/.claude/skills/relay: the hooks then depend on Claude Code setting CLAUDE_PLUGIN_ROOT"
+  say "cap $MAX rounds, up to ${TIMEOUT}s per review"
+  [ "$BAD" = 0 ] || { say "not ready: fix the FAIL lines above"; exit 2; }
+  say "ready"
+}
+
+case ${1:-} in
+  start) shift; cmd_start "$@" ;;
+  tab) shift; cmd_tab "$@" ;;
+  who) cmd_who ;;
+  doctor) cmd_doctor ;;
+  claim) cmd_claim ;;
+  review) cmd_review ;;
+  gate) cmd_gate ;;
+  unpause) cmd_unpause ;;
+  pause) shift; cmd_pause "$@" ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  *) echo "usage: relay start [--implementer T] [--reviewer T] [--no-kick] [--no-create] | claim | review | pause \"<question>\" | stop | status | who | doctor | tab <terminal> <name>" >&2; exit 2 ;;
+esac

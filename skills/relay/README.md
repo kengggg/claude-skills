@@ -1,0 +1,287 @@
+# relay
+
+An implement and review loop between two coding agents in herdr tabs.
+
+You design a feature with Claude Code in one tab and type `/relay handoff`.
+An implement tab (Claude Code) builds it to a written spec, a review tab
+(Codex by default) reviews it, the findings go back, and this repeats until
+the review passes or a round cap is hit. Both agents stay live in their own
+tabs, so you can watch and step in at any time.
+
+Relay is a Claude Code skill plus one bash script. It uses the two CLIs as
+they are, on your own subscriptions. There is no server, no API key and no
+other harness.
+
+## Requirements
+
+| Need | Notes |
+|---|---|
+| herdr-core (`hc`) | Runs the terminals. Tested with hc 0.1.22. |
+| Claude Code | The design tab and the implement tab. Tested with 2.1.333. |
+| A reviewer CLI | Codex by default, tested with codex-cli 0.172.0. |
+| `git`, `jq`, `bash` 3.2 or later | The bash and jq that macOS ships are enough. |
+| Agents that report status to hc | See [Status reports](#status-reports). |
+
+The full loop has been run on macOS only. The script's tests also pass on
+Debian and Alpine Linux, but no live loop has been run there.
+
+## Install
+
+```sh
+git clone https://github.com/kengggg/claude-skills ~/claude-skills
+mkdir -p ~/.claude/skills
+ln -s ~/claude-skills/skills/relay ~/.claude/skills/relay
+```
+
+The skill has to be reachable as `~/.claude/skills/relay`, as a link or as a
+copy of this folder.
+
+Then open Claude Code in a herdr tab and type `/relay doctor`. It checks the
+tools, the hc core, status reports and whether both agents can be started, and
+it changes nothing.
+
+There is no per-repository setup. The first time an agent starts in a
+repository, Claude Code or Codex may ask whether to trust the folder. Relay
+never answers such a prompt for you:
+
+- If the new implementer shows one, the handoff stops and says so. Answer it
+  in that tab and type `/relay handoff` again.
+- If the new reviewer shows one, the loop starts anyway and the first review
+  waits until you answer it in the review tab.
+
+## Use
+
+1. In a herdr space, work out the feature with Claude Code in one tab.
+2. Type `/relay handoff` in that tab.
+
+That is the only command per feature. The handoff:
+
+- writes the spec to `.relay/GOAL.md` from your conversation,
+- finds the implement and review tabs of that space, or starts the missing
+  ones in new tabs,
+- types `/relay build` into the implement tab.
+
+The implement tab then builds, asks for a review, fixes or rebuts the
+findings, and asks again. It ends with a final report on `VERDICT: PASS`, or
+at the round cap (5 by default).
+
+### Stepping in
+
+| You want to | Do |
+|---|---|
+| See where the loop is | `/relay status` in any tab of that repository |
+| Tell the implementer something | Type in its tab. The loop carries on from there. |
+| Answer a question it paused on | Type the answer in its tab. That ends the pause. |
+| Unblock the reviewer | Answer its prompt in the review tab. If the implementer has already told you it needs you, also type `continue` in its tab. |
+| End the loop early | Tell the implementer to stop the loop, or run `relay stop`. |
+| Pick the loop up after `/clear` or a restart of the implement tab | Type `/relay build` there. |
+
+### Tabs and names
+
+Relay looks at the other tabs of the space your design tab is in.
+
+- A tab whose name contains `Implement` or `Build` is the implementer. A tab
+  whose name contains `Review` is the reviewer.
+- If your design tab's name carries an issue number such as `#42`, a role tab
+  with the same number wins. A role tab with no number is shared and comes
+  second. A role tab with another number is never used.
+- A missing role gets a new terminal and a new tab named after your design
+  tab, for example `#42 Dark mode - Implement`.
+
+`/relay handoff use t7 as implementer and t8 as reviewer` names the terminals
+yourself. `relay who` shows what a handoff from this tab would use, and
+changes nothing.
+
+Agents that relay starts are hc terminals with names like
+`relay-myrepo-3fa2-42-impl`: folder, a hash of its path, the issue number,
+the role. A later handoff finds them again by that name.
+
+Relay also works from an hc terminal that is in no herdr app tab. It then
+starts the agents without tabs and prints their names for `hc attach`.
+
+A tab that is reused keeps its conversation. Relay never clears a session.
+
+## Settings
+
+Settings live in `~/.config/relay/config` as `KEY=value` lines. An environment
+variable of the same name wins. The file is read as text and never executed.
+
+```
+RELAY_IMPL_CMD=claude --model opus --effort xhigh
+RELAY_REVIEW_CMD=codex --no-daemon -s workspace-write -c model_reasoning_effort=xhigh
+RELAY_MAX_ROUNDS=4
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `RELAY_IMPL_CMD` | `claude` | Command that starts a new implementer |
+| `RELAY_REVIEW_CMD` | `codex --no-daemon -s workspace-write` | Command that starts a new reviewer |
+| `RELAY_MAX_ROUNDS` | `5` | Review rounds before the loop gives up |
+| `RELAY_TIMEOUT` | `3600` | Seconds the implementer waits for one review |
+| `RELAY_GRACE` | `30` | Seconds an idle reviewer gets before it is asked once more |
+| `RELAY_BOOT_WAIT` | `60` | Seconds a handoff gives a new or busy implementer to become free |
+| `RELAY_SHELL` | `$SHELL` | Shell that starts the agents, as a login shell |
+| `RELAY_IMPL_TAB` | `implement\|build` | Tab names that mean implementer (regex, any case) |
+| `RELAY_REVIEW_TAB` | `review` | Tab names that mean reviewer |
+| `RELAY_APP_DOC` | `herdr-app` | The hc document that holds the herdr app's layout |
+
+The two commands only apply when relay starts an agent. A tab you already
+opened keeps whatever you started in it. The round cap and the timeout are
+fixed at handoff and stored in `.relay/`, so every tab agrees on them.
+
+Things to know when you change the commands:
+
+- **Codex needs `--no-daemon`.** Without it, hc cannot see what Codex runs.
+- **The reviewer must be able to write one file without asking.** That is
+  what `-s workspace-write` is for. With a read-only sandbox the reviewer
+  stops at a prompt every round.
+- **The implementer runs in whatever permission mode your Claude Code uses.**
+  In a mode that asks before edits or commands, the loop still works but
+  waits at each prompt, and herdr shows the tab as blocked. Relay has only
+  been run with an implementer in auto mode.
+- **Another reviewer** has to report its status to hc, read a message and
+  write `.relay/review-N.md` ending in `VERDICT: PASS` or `VERDICT: FAIL`.
+  Only Codex has been tried.
+
+## How it works
+
+Relay is a small state machine whose state is plain files in `.relay/` at
+the repository root. The agents exchange two kinds of hc message, the kick
+and the review request. Everything else goes through the files, which is why
+typing into a tab in the middle of a run cannot corrupt the loop.
+
+```
+Design tab (Claude)          Implement tab (Claude)            Review tab (Codex)
+/relay handoff
+  writes .relay/GOAL.md
+  relay start
+    records base commit, cap
+    finds or starts both tabs
+    types "/relay build" ──▶ relay claim (records session id)
+  reports and stops          builds to GOAL.md
+                             relay review (in background)
+                               creates round-1.sent
+                               hc send ──────────────────────▶ reads REVIEWER.md, GOAL.md, the diff
+                               polls review-1.md ◀──────────── writes review-1.md, last line VERDICT
+                             new turn: the review text
+                             FAIL: fix, write response-1.md,
+                                   relay review again (round 2)
+                             PASS or cap: final report
+```
+
+Four mechanisms keep it running with nobody typing:
+
+1. **The kick.** `relay start` types `/relay build` into the implement tab
+   without hc's sender tag. With the tag, the text arrives wrapped in
+   `<hc from="t4">` and Claude Code does not run it as a command.
+2. **The background wait.** The implementer runs `relay review` in the
+   background and ends its turn. The script returns once the review file has
+   a verdict. Claude Code starts a new turn when a background command ends,
+   and the script's output is the next instruction.
+3. **The gate.** The skill registers a Stop hook that runs `relay gate` each
+   time the implement session tries to end a turn. While the loop is
+   unfinished the gate refuses and names the next step. It lets the session
+   rest when the loop is paused, stopped, waiting on a person, waiting on a
+   review, passed, or at the cap. It only acts on the session that claimed
+   the loop, and any error lets the session stop.
+4. **Round markers.** Round N exists once `.relay/round-N.sent` exists. The
+   file is created atomically, so two callers can never open the same round,
+   and the cap is checked before a round is opened.
+
+### Files in `.relay/`
+
+| File | Meaning |
+|---|---|
+| `GOAL.md` | The spec: goal, acceptance criteria, constraints, verification commands |
+| `REVIEWER.md` | The reviewer's rules, copied from `reviewer-brief.md` at each handoff |
+| `base`, `max`, `timeout` | Base commit, round cap and wait limit of this handoff |
+| `implementer`, `reviewer`, `session` | The two terminals and the Claude Code session that owns the loop |
+| `round-N.sent` | Round N was sent to the reviewer |
+| `review-N.md` | The review. Its last line is the verdict. |
+| `response-N.md` | The implementer's reply to review N, required before round N+1 |
+| `paused`, `needs-human`, `stopped` | Why the loop is resting |
+| `log` | One line per event |
+| `history/` | Rounds of earlier handoffs |
+
+`.relay/` is added to `.git/info/exclude`, so it never shows up in
+`git status` and nothing is added to your `.gitignore`. Outside the
+repository, relay writes one thing: new tabs in the herdr app's layout.
+
+### Commands
+
+`relay` below is `bash ~/.claude/skills/relay/scripts/relay`.
+
+| Command | Run by | Does |
+|---|---|---|
+| `relay start` | design tab | Records the handoff, finds or starts the agents, kicks the implementer |
+| `relay claim` | implement tab | Makes this Claude Code session the owner of the loop |
+| `relay review` | implement tab | Opens the next round or waits on the open one, prints the review |
+| `relay pause "<question>"` | implement tab | Lets the session stop to ask you something |
+| `relay stop` | anyone | Ends the loop. Reviews stay in `.relay/`. |
+| `relay status`, `relay who`, `relay doctor` | anyone | Read-only reports |
+| `relay tab <terminal> <name>` | anyone | Puts an hc terminal in a new tab of this space |
+
+`relay review` exits 0 with a verdict, 2 on a setup error, 3 at the round
+cap, and 4 when a person is needed.
+
+### Status reports
+
+Relay reads each agent's status from hc (`hc get <terminal> --json`, field
+`status.state`). It types into a terminal only when that terminal reports
+`idle` or `done`. A terminal that is busy, sits at a prompt or reports
+nothing is left alone, because typing there could answer a question that is
+yours to answer.
+
+On the tested setup both Claude Code and Codex report `idle`, `working`,
+`done` and `blocked` to hc. Relay does nothing to turn that on.
+`/relay doctor` checks it for the Claude Code session it runs in.
+
+An agent that never reports status cannot be driven. For such an
+implementer, type `/relay build` in its tab yourself. Such a reviewer is not
+supported: the review request is never sent.
+
+## When it stops
+
+| Message | Meaning | Do |
+|---|---|---|
+| `implementer … is not free (working)` | The implement tab is in the middle of a turn | Wait for it, then hand off again |
+| `implementer … is waiting on a prompt only a person can answer` | A trust or permission question is showing there | Answer it in the implement tab, then hand off again |
+| `implementer … reports no status to hc` | It is still starting, or this agent sends no status | Look at its tab and hand off again, or type `/relay build` there |
+| `note: reviewer … is not ready` | The reviewer shows a first-run prompt | Answer it in the review tab. The first review waits for that. |
+| `round N was not sent: reviewer …` | The reviewer was not free for the whole wait, one hour by default | Look at the review tab, then type `continue` in the implement tab |
+| `no verdict for round N: reviewer … is blocked` | The reviewer needs a person in the middle of a review | Answer in the review tab, then type `continue` in the implement tab |
+| `write .relay/response-N.md first` | The implementer asked for a review without answering the last one | Nothing. It writes the reply and asks again. |
+| `round cap reached` | Still FAIL after the last round | Read the final report and decide |
+| `could not be placed in a tab` | The terminal runs, but the app layout could not be changed | `hc attach <terminal>` |
+
+## Limits
+
+- One loop per checkout, because the state is `.relay/` at the repository root.
+- Finding and creating tabs depends on the layout document of the herdr app
+  as it is in hc 0.1.22. It is not a documented interface. If it changes,
+  name the terminals in the handoff and open them with `hc attach`.
+- The implementer must be Claude Code. The loop relies on its skills, hooks
+  and background commands.
+- Relay does not push, merge or post to an issue. Put that in the spec if
+  you want the implementer to do it.
+
+## Tests
+
+From this folder:
+
+```sh
+bash tests/run.sh          # every test
+bash tests/run.sh gate     # only tests whose name contains "gate"
+```
+
+The tests run the real script against a stand-in `hc` (`tests/fake-hc`) in
+throwaway repositories. They never reach a real herdr core, your settings or
+your projects. They cover the gate, the round logic, tab matching, starting
+agents, settings and `relay doctor`. What they cannot cover is the behaviour
+of the real CLIs, so after a change to how agents are started or messaged,
+run one real loop in a scratch repository.
+
+## Remove
+
+Delete the link `~/.claude/skills/relay`, your clone, `~/.config/relay`, and
+the `.relay/` folder of any repository you used it in.

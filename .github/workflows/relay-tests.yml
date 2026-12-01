@@ -1,0 +1,25 @@
+name: relay tests
+on:
+  push:
+    paths:
+      - skills/relay/**
+      - .github/workflows/relay-tests.yml
+  pull_request:
+    paths:
+      - skills/relay/**
+      - .github/workflows/relay-tests.yml
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: bash skills/relay/tests/run.sh
+      - name: Tests on the bash 3.2 that macOS ships
+        if: runner.os == 'macOS'
+        run: /bin/bash skills/relay/tests/run.sh

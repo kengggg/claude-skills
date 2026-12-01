@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# A stand-in for hc that answers only the calls relay makes. Its state is
+# plain files under $FAKE_HC, which the tests write and read:
+#
+#   terms/<address>.json  what `hc get <t> --json` prints for that terminal
+#   doc.json              {"version": N, "value": {...}}, the app layout document
+#   sent.log              one line per send: target <TAB> tagged|typed <TAB> text
+#   run.log               one line per run: its arguments
+#   on-send               optional program run after each send, with: target text
+#   send-fails            when present, every send fails
+#   conflict-once         when present, the next doc.set loses to another writer
+#   run-status            status a terminal started by `run` reports (default idle)
+
+set -u
+F=${FAKE_HC:?fake hc needs FAKE_HC}
+
+find_term() { # address or name -> its file
+  local f
+  [ -f "$F/terms/$1.json" ] && { echo "$F/terms/$1.json"; return 0; }
+  for f in "$F"/terms/*.json; do
+    [ -e "$f" ] || continue
+    [ "$(jq -r '.name // empty' "$f")" = "$1" ] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+  --version) echo "hc 0.0.0-fake" ;;
+  ls) exit 0 ;;
+  get)
+    f=$(find_term "${1:-}") || { echo "no terminal ${1:-}" >&2; exit 3; }
+    cat "$f" ;;
+  send)
+    [ -e "$F/send-fails" ] && exit 9
+    f=$(find_term "${1:-}") || exit 3
+    a=$(jq -r .address "$f")
+    how=typed; [ -n "${HC_TERMINAL_ID:-}" ] && how=tagged
+    printf '%s\t%s\t%s\n' "$a" "$how" "$2" >>"$F/sent.log"
+    [ -x "$F/on-send" ] && "$F/on-send" "$a" "$2"
+    exit 0 ;;
+  wait) sleep 0.2 ;;
+  exec)
+    [ "${1:-}" = -- ] && shift
+    "$@" ;;
+  run)
+    echo "$*" >>"$F/run.log"
+    name=""
+    while [ $# -gt 0 ]; do
+      case $1 in --name) name=$2; shift 2 ;; --) break ;; *) shift ;; esac
+    done
+    a=t$(( $(ls "$F/terms" | wc -l) + 101 ))
+    s=idle; [ -s "$F/run-status" ] && s=$(cat "$F/run-status")
+    jq -n --arg a "$a" --arg n "$name" --arg s "$s" \
+      '{address: $a, name: $n, state: "live", status: (if $s == "none" then null else {state: $s} end)}' >"$F/terms/$a.json" ;;
+  connect)
+    read -r req
+    case $(printf '%s' "$req" | jq -r .method) in
+      doc.get)
+        if [ -f "$F/doc.json" ]; then jq -c '{jsonrpc: "2.0", id: 1, result: {version: .version, value: .value}}' "$F/doc.json"
+        else echo '{"jsonrpc":"2.0","id":1,"result":{"version":0,"value":null}}'; fi ;;
+      doc.set)
+        if [ -e "$F/conflict-once" ]; then   # someone else saved first
+          rm -f "$F/conflict-once"
+          jq -c '.version += 1' "$F/doc.json" >"$F/doc.new" && mv "$F/doc.new" "$F/doc.json"
+        fi
+        if [ "$(printf '%s' "$req" | jq -r .params.version)" = "$(jq -r .version "$F/doc.json")" ]; then
+          printf '%s' "$req" | jq -c '{version: (.params.version + 1), value: .params.value}' >"$F/doc.new" && mv "$F/doc.new" "$F/doc.json"
+          jq -c '{jsonrpc: "2.0", id: 1, result: {version: .version}}' "$F/doc.json"
+        else
+          echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"version conflict"}}'
+        fi ;;
+      *) echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown method"}}' ;;
+    esac ;;
+  *) echo "fake hc: unknown command '$cmd'" >&2; exit 64 ;;
+esac
