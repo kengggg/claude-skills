@@ -1,7 +1,7 @@
 ---
 name: relay
-description: Use when the user types /relay in a herdr tab to hand a designed feature to the implement and review tabs, or when a session is told to run /relay build, or needs to pause, stop or check a running relay loop.
-argument-hint: "handoff [notes] | build | status | doctor"
+description: Use when the user types /relay in a herdr tab to hand a designed feature to the implement and review tabs, or when a session is told to run /relay build, or needs to pause, stop, check or close a relay loop.
+argument-hint: "handoff [notes] | build | status | close | doctor"
 disable-model-invocation: true
 allowed-tools: Bash(bash ${CLAUDE_SKILL_DIR}/scripts/relay:*)
 hooks:
@@ -77,8 +77,13 @@ Follow the section its first word names. With no arguments, follow **handoff**.
    ends or needs a person, and names your next step:
    - **The loop ended.** Check the result yourself before you report: rerun
      the spec's verification commands and read the diff, the last review and
-     the implementer's report. Then tell the user the verdict and rounds,
-     what changed, what your check found, and what is theirs to decide.
+     the implementer's report. After a pass, when every command passes and
+     your check leaves the implementer nothing to fix or answer, run
+     `relay close`: it ends the implement and review agents and removes
+     their tabs. In every other case leave the two tabs open. Then tell the
+     user the verdict and rounds, what changed, what your check found,
+     whether the two tabs are closed or still open, and what is theirs to
+     decide.
    - **A person is needed.** Tell the user what is waiting for them and in
      which tab, then run `relay wait --again` in the background.
 
@@ -126,6 +131,13 @@ When it blocks, it names the next step.
 
 Run `relay status` and report what it prints. `relay who` previews which
 tabs a handoff from this tab would use or start, and changes nothing.
+
+## close
+
+Run `relay close` and report what it prints. Once the loop has passed,
+reached the round cap or been stopped, it ends the implement and review
+agents that relay started and removes their tabs. Agents the user opened
+stay, and so does one that is busy.
 
 ## doctor
 

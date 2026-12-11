@@ -62,6 +62,9 @@ tabs() { # "tab name=terminal" ...: one app space holding those tabs
   jq -n --argjson tabs "$v" '{version: 7, value: {spaces: [{id: "s1", name: "Space", tabs: $tabs}]}}' >"$FAKE_HC/doc.json"
 }
 
+tab_names() { jq -r '[.value.spaces[0].tabs[].name] | join(", ")' "$FAKE_HC/doc.json"; }   # the tabs of the space, in order
+retab() { jq --arg a "$1" --arg b "$2" '(.value.spaces[0].tabs[] | select(.name == $a) | .name) = $b' "$FAKE_HC/doc.json" >"$FAKE_HC/doc.new" && mv "$FAKE_HC/doc.new" "$FAKE_HC/doc.json"; }   # <old name> <new name>: the person renames a tab
+
 spec() { mkdir -p .relay && echo "build the thing" >.relay/GOAL.md; }
 
 loop() { # a loop already handed off: session SID-1 in t2 owns it, t3 reviews
@@ -600,6 +603,32 @@ test_start_never_takes_another_repositorys_agents() {
   out=$(relay start --no-kick 2>&1); hasnt "$out" "started now"   # its own are found again
 }
 
+test_start_renames_a_tab_it_made_when_the_task_changes() {
+  new_repo; spec; tabs "Login page - Design=t1"
+  relay start --no-kick >/dev/null 2>&1
+  eq "$(tab_names)" "Login page - Design, Login page - Implement, Login page - Review" "tabs for the first task"
+  retab "Login page - Design" "Signup - Design"                               # the person moves on to the next task
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit
+  eq "$(tab_names)" "Signup - Design, Signup - Implement, Signup - Review" "tabs for the next task"
+  eq "$(wc -l <"$FAKE_HC/run.log" | tr -d ' ')" 2 "agents started in all"     # the same two agents serve it
+  has "$out" 'the tab "Login page - Implement" is now "Signup - Implement"'
+}
+
+test_start_leaves_the_names_of_tabs_the_person_opened() {
+  new_repo; spec; term t2 "done"; term t3 idle; tabs "Signup - Design=t1" "Implement=t2" "Second look - Review=t3"
+  relay start --no-kick >/dev/null 2>&1; eq $? 0 exit
+  eq "$(cat .relay/implementer) $(cat .relay/reviewer)" "t2 t3" "recorded terminals"
+  eq "$(tab_names)" "Signup - Design, Implement, Second look - Review" tabs
+}
+
+test_start_keeps_a_name_the_person_gave_its_tab_for_the_same_task() {
+  new_repo; spec; tabs "#7 Foo - Design=t1"
+  relay start --no-kick >/dev/null 2>&1
+  retab "#7 Foo - Implement" "#7 Foo - Implement, the auth part"
+  relay start --no-kick >/dev/null 2>&1; eq $? 0 exit
+  eq "$(tab_names)" "#7 Foo - Design, #7 Foo - Implement, the auth part, #7 Foo - Review" tabs
+}
+
 # hc takes a name of 32 characters at most. The fake hc refuses a longer one,
 # as the real hc does, so a start that succeeds here used names that fit.
 long_repo() { # <this terminal's tab name>: a repository whose folder name is long
@@ -756,6 +785,7 @@ test_wait_reports_a_pass_with_the_implementers_report_and_changes_nothing() {
   was=$(state); out=$(relay wait); eq $? 0 exit; eq "$(state)" "$was" ".relay/ after relay wait"
   has "$out" "the loop passed: round 1 of 5"; has "$out" "built it, nothing left open"
   has "$out" "check the result yourself"; eq "$(sent)" 0 "messages sent"
+  has "$out" "run relay close"                                # a clean pass ends with the two tabs closed
 }
 
 test_wait_returns_only_when_the_loop_ends_and_the_report_is_written() {
@@ -779,6 +809,7 @@ test_wait_reports_the_round_cap() {
   : >.relay/round-1.sent; printf 'x\nBLOCKER a:1: bad\nVERDICT: FAIL\n' >.relay/review-1.md
   out=$(relay wait); eq $? 3 exit
   has "$out" "stopped at the round cap: round 1 of 1 is still FAIL"; has "$out" "still open: the race"
+  has "$out" "Leave the implement and review tabs open"; hasnt "$out" "run relay close"   # the person decides there
 }
 
 test_wait_reports_what_needs_a_person_once_then_again_waits_for_it() {
@@ -831,6 +862,114 @@ test_start_archives_the_implementers_report() {
   has "$(cat .relay/history/*/report.md 2>/dev/null)" "the old report"
 }
 
+# ---- close: the agents and their tabs go when the loop is over ---------------------
+
+started_loop() { # [PASS|FAIL]: a handoff whose agents relay started, t102 to implement and t103 to review; round 1 has that verdict
+  new_repo; spec; tabs "#7 Foo - Design=t1" "Notes=t9"
+  relay start --no-kick >/dev/null 2>&1
+  HC_TERMINAL_ID=t102 CLAUDE_CODE_SESSION_ID=SID-7 relay claim >/dev/null 2>&1
+  [ -z "${1:-}" ] || { : >.relay/round-1.sent; printf 'looked\nVERDICT: %s\n' "$1" >.relay/review-1.md; }
+}
+ALL_TABS="#7 Foo - Design, Notes, #7 Foo - Implement, #7 Foo - Review"
+killed() { [ -f "$FAKE_HC/kill.log" ] && tr '\n' ' ' <"$FAKE_HC/kill.log" | sed 's/ $//' || echo none; }   # the terminals ended so far
+
+test_close_ends_the_agents_relay_started_and_removes_their_tabs() {
+  started_loop PASS; eq "$(tab_names)" "$ALL_TABS" "tabs before"
+  out=$(relay close 2>&1); eq $? 0 exit
+  eq "$(killed)" "t102 t103" "agents ended"
+  eq "$(tab_names)" "#7 Foo - Design, Notes" "tabs after"
+  isnt test -e "$FAKE_HC/terms/t102.json"; isnt test -e "$FAKE_HC/terms/t103.json"   # their finished records are cleared too
+  has "$out" "closed the implementer t102"; has "$out" "closed the reviewer t103"
+  has "$out" "claude --resume SID-7"                                               # the way back to its conversation
+  is grep -q "closed: implementer t102, reviewer t103" .relay/log
+}
+
+test_close_leaves_agents_the_person_opened() {
+  new_repo; loop; term t2 "done"; tabs "Design=t1" "Implement=t2" "Review=t3"
+  : >.relay/round-1.sent; printf 'fine\nVERDICT: PASS\n' >.relay/review-1.md
+  out=$(relay close 2>&1); eq $? 0 exit
+  eq "$(killed)" none "agents ended"; eq "$(tab_names)" "Design, Implement, Review" tabs
+  has "$out" "left open: the implementer t2"; has "$out" "left open: the reviewer t3"
+}
+
+test_close_ends_only_its_own_agent_of_a_mixed_pair() {
+  new_repo; spec; term t2 "done"; tabs "Design=t1" "Implement=t2"
+  relay start --no-kick >/dev/null 2>&1                                            # no reviewer yet: relay starts one, t103
+  : >.relay/round-1.sent; printf 'fine\nVERDICT: PASS\n' >.relay/review-1.md
+  out=$(relay close 2>&1); eq $? 0 exit
+  eq "$(killed)" t103 "agents ended"; eq "$(tab_names)" "Design, Implement" tabs
+  has "$out" "left open: the implementer t2"; has "$out" "closed the reviewer t103"
+}
+
+test_close_refuses_while_the_loop_is_running() {
+  started_loop                                                                     # handed off, no review yet
+  out=$(relay close 2>&1); eq $? 2 "exit before any review"; has "$out" "the loop is still running"
+  : >.relay/round-1.sent; printf 'x\nVERDICT: FAIL\n' >.relay/review-1.md         # a failed round with rounds left
+  relay close >/dev/null 2>&1; eq $? 2 "exit after a failed round"
+  relay pause "one file or two?" >/dev/null                                       # a pause is not an end either
+  relay close >/dev/null 2>&1; eq $? 2 "exit while paused"
+  eq "$(killed)" none "agents ended"; eq "$(tab_names)" "$ALL_TABS" tabs
+}
+
+test_close_works_at_the_round_cap_and_after_a_stop() {
+  started_loop FAIL; echo 1 >.relay/max
+  relay close >/dev/null 2>&1; eq $? 0 "exit at the cap"; eq "$(killed)" "t102 t103" "agents ended at the cap"
+  started_loop; relay stop >/dev/null
+  relay close >/dev/null 2>&1; eq $? 0 "exit after a stop"; eq "$(killed)" "t102 t103" "agents ended after a stop"
+}
+
+test_close_leaves_a_busy_agent_alone() {
+  started_loop PASS; hc set-status t102 working                                   # the implementer is still writing its report
+  out=$(relay close 2>&1); eq $? 2 exit
+  has "$out" "the implementer t102 is working"; has "$out" "Nothing was closed"
+  eq "$(killed)" none "agents ended"                                              # not the idle reviewer either
+  hc set-status t102 blocked permission "delete it?"                              # nor one that sits at a prompt
+  relay close >/dev/null 2>&1; eq $? 2 "exit while it sits at a prompt"
+  eq "$(killed)" none "agents ended"; eq "$(tab_names)" "$ALL_TABS" tabs
+}
+
+test_close_is_not_for_an_agent_to_run() {
+  started_loop PASS
+  out=$(HC_TERMINAL_ID=t102 relay close 2>&1); eq $? 2 exit; has "$out" "from the design tab"
+  eq "$(killed)" none "agents ended"
+}
+
+test_close_waits_for_an_agent_that_takes_a_moment_to_end() {
+  started_loop PASS; : >"$FAKE_HC/kill-lag"
+  relay close >/dev/null 2>&1; eq $? 0 exit
+  isnt test -e "$FAKE_HC/terms/t102.json"; isnt test -e "$FAKE_HC/terms/t103.json"
+  eq "$(tab_names)" "#7 Foo - Design, Notes" tabs
+}
+
+test_close_tidies_up_after_an_agent_that_already_ended() {
+  started_loop PASS; hc kill t102; rm "$FAKE_HC/kill.log"                          # the implementer ended by itself: its tab is still there
+  relay close >/dev/null 2>&1; eq $? 0 exit
+  eq "$(killed)" t103 "agents ended"; eq "$(tab_names)" "#7 Foo - Design, Notes" tabs
+  isnt test -e "$FAKE_HC/terms/t102.json"
+}
+
+test_close_keeps_its_place_when_the_layout_changes_under_it() {
+  started_loop PASS; : >"$FAKE_HC/conflict-once"
+  relay close >/dev/null 2>&1; eq $? 0 exit; eq "$(tab_names)" "#7 Foo - Design, Notes" tabs
+}
+
+test_close_keeps_a_tab_that_holds_another_terminal_too() {
+  started_loop PASS                                                                # the person split the implement tab: t9 sits beside the agent
+  jq '(.value.spaces[0].tabs[] | select(.name == "#7 Foo - Implement") | .root.children) += [{type: "block", id: "px", content: {terminal: "t9"}}]' \
+    "$FAKE_HC/doc.json" >"$FAKE_HC/doc.new" && mv "$FAKE_HC/doc.new" "$FAKE_HC/doc.json"
+  relay close >/dev/null 2>&1; eq $? 0 exit
+  eq "$(killed)" "t102 t103" "agents ended"; eq "$(tab_names)" "#7 Foo - Design, Notes, #7 Foo - Implement" tabs
+}
+
+test_close_says_so_when_the_agents_are_already_gone() {
+  started_loop PASS; relay close >/dev/null 2>&1
+  out=$(relay close 2>&1); eq $? 0 exit; has "$out" "nothing to close"; eq "$(killed)" "t102 t103" "agents ended, once each"
+}
+
+test_close_needs_a_loop() {
+  new_repo; out=$(relay close 2>&1); eq $? 2 exit; has "$out" "nothing to close"
+}
+
 # ---- what relay changes ---------------------------------------------------------
 
 files() { # every path and checksum that relay may not change
@@ -849,7 +988,7 @@ test_writes_only_in_relay_the_exclude_file_and_the_layout() {
   files >"$FAKE_HC/files.before"
   { relay start --no-kick; HC_TERMINAL_ID=t102 CLAUDE_CODE_SESSION_ID=S relay claim; relay review; relay status
     relay who; relay pause "which one?"; relay wait; hook S | relay unpause; hook S | relay gate; relay stop
-    relay wait; relay tab t1 Extra; relay doctor; } >/dev/null 2>&1
+    relay wait; relay tab t1 Extra; relay doctor; relay close; } >/dev/null 2>&1
   files >"$FAKE_HC/files.after"; eq "$(diff "$FAKE_HC/files.before" "$FAKE_HC/files.after")" "" "changes outside .relay/"
   eq "$(cat .git/info/exclude)" "$(printf '*.log\n.relay/')" ".git/info/exclude"
   is grep -q '"Extra"' "$FAKE_HC/doc.json"; is test -s .relay/review-1.md

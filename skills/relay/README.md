@@ -65,7 +65,10 @@ That is the only command per feature. The handoff:
 - waits in the background, and comes back to you in the design tab when the
   loop ends or needs you. At the end it checks the result itself first: it
   reruns the spec's verification commands and reads the diff and the
-  implementer's report.
+  implementer's report,
+- closes the implement and review tabs it started, when the loop passed and
+  that check found nothing. In every other case they stay open for you, and
+  `/relay close` closes them when you are done.
 
 The implement tab then builds, asks for a review, fixes or rebuts the
 findings, and asks again. It ends with a final report on `VERDICT: PASS`, or
@@ -83,6 +86,7 @@ and asks you rather than deciding on its own.
 | Unblock the reviewer | Answer its prompt in the review tab. If the implementer has already told you it needs you, also type `continue` in its tab. |
 | End the loop early | Tell the implementer to stop the loop, or run `relay stop`. |
 | Pick the loop up after `/clear` or a restart of the implement tab | Type `/relay build` there. |
+| Close the implement and review tabs after a loop | `/relay close` in the design tab. It closes only what relay started. |
 
 ### Tabs and names
 
@@ -104,6 +108,18 @@ Agents that relay starts are hc terminals with names like
 `relay-myrepo-3fa2-42-impl`: folder, a hash of its path, the issue number,
 the role. A later handoff finds them again by that name. hc takes a name of
 32 characters at most, so a long folder name is cut shorter to fit.
+
+Relay names a tab when it starts the agent in it, and the name stays. With
+an issue number in the design tab's name, each task gets its own tabs, so
+the names always say which task a tab serves. Without a number the next
+handoff reuses the agents, and relay then renames the tabs it made to the
+design tab's new name. Tabs you opened yourself are never renamed or closed.
+
+`relay close` ends the agents relay started for a loop and removes their
+tabs. It works once the loop has passed, reached the round cap or been
+stopped, and it leaves a busy agent alone. Nothing is lost: the work is in
+the repository, and `relay close` prints the `claude --resume` command for
+the implementer's conversation. A Codex reviewer's is under `codex resume`.
 
 Relay also works from an hc terminal that is in no herdr app tab. It then
 starts the agents without tabs and prints their names for `hc attach`.
@@ -180,7 +196,10 @@ Design tab (Claude)          Implement tab (Claude)            Review tab (Codex
                                    relay review again (round 2)
                              PASS or cap: final report,
   new turn: checks the ◀────── written to report.md
-  result and tells you
+  result, on a clean pass
+  relay close (ends both
+  agents, removes their
+  tabs), and tells you
 ```
 
 Four mechanisms keep it running with nobody typing:
@@ -237,6 +256,7 @@ repository, relay writes one thing: new tabs in the herdr app's layout.
 | `relay review` | implement tab | Opens the next round or waits on the open one, prints the review |
 | `relay pause "<question>"` | implement tab | Lets the session stop to ask you something |
 | `relay stop` | anyone | Ends the loop, and a `relay review` that is waiting. Reviews stay in `.relay/`. |
+| `relay close` | design tab | Once the loop is over, ends the agents relay started and removes their tabs. Leaves agents you opened, and busy ones. |
 | `relay wait [--again]` | design tab | Returns when the loop ends or needs a person, with what happened and the next step. `--again` first waits out what it already reported. Changes nothing. |
 | `relay status`, `relay who`, `relay doctor` | anyone | Read-only reports |
 | `relay tab <terminal> <name>` | anyone | Puts an hc terminal in a new tab of this space |

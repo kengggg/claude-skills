@@ -94,11 +94,13 @@ JQ_TERMS='def terms: [.. | objects | .content?.terminal? | strings];'
 
 doc_value() { api "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"doc.get\",\"params\":{\"name\":\"$APP_DOC\"}}" | jq -c '.result.value // empty' 2>/dev/null; }
 
-my_tab() { # name of the tab this terminal sits in
-  [ -n "$ME" ] || return 0
-  doc_value | jq -r --arg me "$ME" "$JQ_TERMS"'
-    first(.spaces[]?.tabs[]? | select(terms | index($me)) | .name) // empty' 2>/dev/null
+tab_of() { # <address>: name of the tab that terminal sits in
+  [ -n "$1" ] || return 0
+  doc_value | jq -r --arg t "$1" "$JQ_TERMS"'
+    first(.spaces[]?.tabs[]? | select(terms | index($t)) | .name) // empty' 2>/dev/null
 }
+
+my_tab() { tab_of "$ME"; }
 
 sibling_tabs() { # "address<TAB>tab name" for the other tabs of my space
   [ -n "$ME" ] || return 0
@@ -127,23 +129,18 @@ EOF
 
 newid() { { uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$$RANDOM$RANDOM$RANDOM"; } | tr -d '\n-' | tr 'A-F' 'a-f'; }
 
-add_tab() { # <terminal> <tab name>: put it in a new tab of my space
-  local try=0 r ver val new tid pid req a
-  [ -n "$ME" ] || return 1
-  a=$(taddr "$1"); [ -n "$a" ] || return 1    # the app refers to terminals by address
-  set -- "$a" "$2"
+# Change the app's layout with a jq program that gets the layout and gives the
+# new one. Someone else may save in between: then read again and retry.
+edit_layout() { # <jq program> [jq arguments]
+  local prog=$1 try=0 r ver val new req
+  shift
   while [ "$try" -lt 3 ]; do
     r=$(api "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"doc.get\",\"params\":{\"name\":\"$APP_DOC\"}}") || return 1
     ver=$(printf '%s' "$r" | jq -r '.result.version // empty') || return 1
     val=$(printf '%s' "$r" | jq -c '.result.value // empty') || return 1
     [ -n "$ver" ] && [ -n "$val" ] || return 1
-    tid=tb$(newid); pid=p$(newid)
-    new=$(printf '%s' "$val" | jq -c --arg me "$ME" --arg a "$1" --arg n "$2" --arg tid "$tid" --arg pid "$pid" "$JQ_TERMS"'
-      (.spaces | map(any(.tabs[]?; terms | index($me))) | index(true)) as $i
-      | if $i == null then error("no space") else
-          .spaces[$i].tabs += [{id: $tid, name: $n,
-            root: {children: [{content: {terminal: $a}, id: $pid, type: "block"}], id: $tid, type: "row"}}]
-        end' 2>/dev/null) || return 1
+    new=$(printf '%s' "$val" | jq -c "$@" "$JQ_TERMS$prog" 2>/dev/null) || return 1
+    [ "$new" != "$val" ] || return 0            # already as wanted
     req=$(jq -cn --argjson v "$new" --argjson ver "$ver" --arg d "$APP_DOC" \
       '{jsonrpc: "2.0", id: 1, method: "doc.set", params: {name: $d, value: $v, version: $ver}}') || return 1
     api "$req" | jq -e '.result.version' >/dev/null 2>&1 && return 0
@@ -151,6 +148,30 @@ add_tab() { # <terminal> <tab name>: put it in a new tab of my space
   done
   return 1
 }
+
+add_tab() { # <terminal> <tab name>: put it in a new tab of my space
+  local a
+  [ -n "$ME" ] || return 1
+  a=$(taddr "$1"); [ -n "$a" ] || return 1    # the app refers to terminals by address
+  edit_layout '
+    (.spaces | map(any(.tabs[]?; terms | index($me))) | index(true)) as $i
+    | if $i == null then error("no space") else
+        .spaces[$i].tabs += [{id: $tid, name: $n,
+          root: {children: [{content: {terminal: $a}, id: $pid, type: "block"}], id: $tid, type: "row"}}]
+      end' --arg me "$ME" --arg a "$a" --arg n "$2" --arg tid "tb$(newid)" --arg pid "p$(newid)"
+}
+
+# These two reach only a tab that holds that one terminal and nothing else. A
+# tab the person split to hold more is left as it is.
+drop_tab() { # <address>
+  edit_layout '(.spaces[]? | select(.tabs) | .tabs) |= map(select(terms != [$a]))' --arg a "$1"
+}
+rename_tab() { # <address> <tab name>
+  edit_layout '(.spaces[]? | select(.tabs) | .tabs[] | select(terms == [$a]) | .name) = $n' --arg a "$1" --arg n "$2"
+}
+
+# True for a terminal that relay started: it has a name of the kind relay gives.
+ours() { hc get "$1" --json 2>/dev/null | jq -e '(.name // "") | test("^relay-.*-(impl|review)$")' >/dev/null 2>&1; }
 
 # Which terminals serve this feature: a flag, else a sibling tab named for
 # the role, else a terminal an earlier handoff started. Leaves IMPL or REV
@@ -358,7 +379,7 @@ report() { # <round>: print the review and the next step; exit 0 or 3
 # ---- commands -------------------------------------------------------------
 
 cmd_start() {
-  local kick=1 create=1 f ts name made="" impl rev
+  local kick=1 create=1 f ts name made="" impl rev pair cur
   IMPL=""; REV=""
   while [ $# -gt 0 ]; do
     case $1 in
@@ -418,6 +439,15 @@ cmd_start() {
   [ "$impl" != "$ME" ] && [ "$rev" != "$ME" ] || die "this terminal cannot be its own implementer or reviewer"
   echo "$impl" >"$D/implementer"; echo "$rev" >"$D/reviewer"
   log "start: implementer $impl, reviewer $rev${made:+, started:$made}"   # the handoff is complete: reviews may use it
+
+  # An agent relay started for an earlier task now serves this one, and its
+  # tab says so. A tab that already carries this task's label keeps its name.
+  for pair in "$impl Implement" "$rev Review"; do
+    [ -n "$PREFIX" ] && ours "${pair% *}" || continue
+    cur=$(tab_of "${pair% *}")
+    case $cur in '' | "$PREFIX"*) continue ;; esac
+    rename_tab "${pair% *}" "$PREFIX - ${pair#* }" && say "note: the tab \"$cur\" is now \"$PREFIX - ${pair#* }\""
+  done
 
   say "spec .relay/GOAL.md, base $(cut -c1-12 "$D/base"), cap $MAX rounds"
   # New agents need a moment to boot. The whole wait stays well under the two
@@ -618,9 +648,60 @@ wait_end() { # <round> <PASS|FAIL>: print the outcome and the design tab's next 
   else
     say "the implementer wrote no .relay/report.md. Its final report is in its tab ($impl)."
   fi
-  say "next: check the result yourself before you tell the user. Rerun the verification commands in .relay/GOAL.md, and read git diff --stat $(cut -c1-12 "$D/base") and .relay/review-$n.md. Then tell the user the verdict and the rounds, what changed, what your own check found, and what is left for them to decide. Change, commit and push nothing unless they ask."
+  say "next: check the result yourself before you tell the user. Rerun the verification commands in .relay/GOAL.md, and read git diff --stat $(cut -c1-12 "$D/base") and .relay/review-$n.md."
+  if [ "$2" = PASS ]; then
+    say "When every command passes and your check leaves the implementer nothing to fix or answer, run relay close: it ends the implement and review agents and removes their tabs. Otherwise leave the two tabs open."
+  else
+    say "Leave the implement and review tabs open: the user decides about the open findings there."
+  fi
+  say "Then tell the user the verdict and the rounds, what changed, what your own check found, whether the two tabs are closed or still open (/relay close closes them), and what is left for them to decide. Change, commit and push nothing unless they ask."
   [ "$2" = PASS ] && exit 0
   exit 3
+}
+
+# End the agents relay started for this loop and remove their tabs, once the
+# loop is over. An agent the person opened is theirs, and a busy one may be in
+# the middle of something: both stay.
+cmd_close() {
+  local n v role t s i sid closed="" kept="" failed=""
+  need hc; need jq; repo
+  [ -s "$D/implementer" ] && [ -s "$D/reviewer" ] || die "no loop here: nothing to close"
+  load_cfg
+  n=$(latest_round); v=""; [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
+  [ -e "$D/stopped" ] || [ "$v" = PASS ] || { [ "$v" = FAIL ] && [ "$n" -ge "$MAX" ]; } ||
+    die "the loop is still running (round $n of $MAX). relay close is for a loop that passed, reached the round cap or was stopped (relay stop)"
+  # Look at both agents before touching either.
+  for role in implementer reviewer; do
+    t=$(cat "$D/$role")
+    [ "$t" != "$ME" ] || die "this tab is the $role, which relay close would end. Run it from the design tab"
+    [ -n "$t" ] && ours "$t" || continue
+    s=$(tstatus "$t")
+    case $s in idle | done | gone) ;;
+      *) die "the $role $t is $s, and relay close leaves a busy agent alone. Nothing was closed. Run it again when the agent is at rest, or close that tab yourself" ;;
+    esac
+  done
+  sid=$(sed -n 's/.* claim: session \([^ ]*\).*/\1/p' "$D/log" 2>/dev/null | tail -1)
+  for role in implementer reviewer; do
+    t=$(cat "$D/$role")
+    [ -n "$t" ] || continue                     # hc picks a terminal itself when given none
+    if ! ours "$t"; then
+      [ "$(tstatus "$t")" = gone ] || { say "left open: the $role $t, which relay did not start"; kept=1; }
+      continue
+    fi
+    [ "$(tstatus "$t")" = gone ] || hc kill "$t" >/dev/null 2>&1    # one that ended by itself needs only the tidying
+    i=0; while [ "$(tstatus "$t")" != gone ] && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
+    if [ "$(tstatus "$t")" != gone ]; then
+      say "the $role $t did not end. Its tab stays: look at it"; failed=1; continue
+    fi
+    drop_tab "$t" || say "note: the tab of $t could not be removed from the app layout"
+    hc rm "$t" >/dev/null 2>&1
+    closed="$closed${closed:+,} $role $t"
+    if [ "$role" = implementer ] && [ -n "$sid" ]; then say "closed the $role $t and its tab. Give the user the command that opens its conversation again: claude --resume $sid"
+    else say "closed the $role $t and its tab"; fi
+  done
+  [ -z "$closed" ] || log "closed:$closed"
+  [ -n "$closed$kept$failed" ] || say "nothing to close: this loop's agents are already gone"
+  [ -z "$failed" ] || exit 1
 }
 
 # For the design tab: wait until the loop ends or needs a person, then print
@@ -789,7 +870,8 @@ case ${1:-} in
   unpause) cmd_unpause ;;
   pause) shift; cmd_pause "$@" ;;
   stop) cmd_stop ;;
+  close) cmd_close ;;
   wait) shift; cmd_wait "$@" ;;
   status) cmd_status ;;
-  *) echo "usage: relay start [--implementer T] [--reviewer T] [--no-kick] [--no-create] | wait [--again] | claim | review | pause \"<question>\" | stop | status | who | doctor | tab <terminal> <name>" >&2; exit 2 ;;
+  *) echo "usage: relay start [--implementer T] [--reviewer T] [--no-kick] [--no-create] | wait [--again] | claim | review | pause \"<question>\" | stop | close | status | who | doctor | tab <terminal> <name>" >&2; exit 2 ;;
 esac

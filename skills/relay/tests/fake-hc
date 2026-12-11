@@ -17,6 +17,9 @@
 #                         A name the real hc refuses (over 32 characters, or
 #                         other than a-z 0-9 - _) is refused here too.
 #   run-fails             when present, every run is refused with its content as the error
+#   kill.log              one line per kill: its terminal. A killed terminal is
+#                         finished, and `rm` clears a finished one, as in the real hc.
+#   kill-lag              when present, a killed terminal takes a second to finish
 #   on-send               optional program run after each send, with: target text
 #   send-fails            when present, every send fails
 #   conflict-once         when present, the next doc.set loses to another writer
@@ -69,6 +72,20 @@ case $cmd in
     f=$(find_term "${1:-}") || exit 3
     jq -c --arg s "$2" --arg k "${3:-}" --arg m "${4:-}" '.status = (if $s == "none" then null
       else {state: $s} + (if $k == "" then {} else {kind: $k, msg: $m} end) end)' "$f" >"$F/$$.new" && mv "$F/$$.new" "$f" ;;
+  kill)
+    echo "${1:-(no terminal)}" >>"$F/kill.log"
+    [ -n "${1:-}" ] || exit 64                 # the real hc would pick a terminal itself
+    f=$(find_term "$1") || exit 3
+    if [ -e "$F/kill-lag" ]; then
+      ( sleep 1; jq -c '.state = "finished"' "$f" >"$F/k$$.new" && mv "$F/k$$.new" "$f" ) >/dev/null 2>&1 &
+    else
+      jq -c '.state = "finished"' "$f" >"$F/k$$.new" && mv "$F/k$$.new" "$f"
+    fi ;;
+  rm)
+    [ -n "${1:-}" ] || exit 64
+    f=$(find_term "$1") || exit 3
+    [ "$(jq -r .state "$f")" != live ] || { echo '{"error":{"kind":"busy","message":"it is still running"}}' >&2; exit 1; }
+    rm -f "$f" ;;
   exec)
     [ "${1:-}" = -- ] && shift
     "$@" ;;
