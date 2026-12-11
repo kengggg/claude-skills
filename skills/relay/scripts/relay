@@ -731,8 +731,11 @@ cmd_wait() {
     if [ -z "$who" ]; then since=""; elif [ -z "$since" ]; then since=$SECONDS; fi
 
     why=""
-    if [ -e "$D/paused" ]; then why="paused: $(cat "$D/paused")"
-    elif [ -e "$D/needs-human" ]; then why="needs: $(cat "$D/needs-human")"
+    # One read of each marker, and only a read that gives text counts. A
+    # marker can go between a look and a read, when the person answers a
+    # pause, and it is empty for an instant while it is written.
+    if why=$(cat "$D/paused" 2>/dev/null) && [ -n "$why" ]; then why="paused: $why"
+    elif why=$(cat "$D/needs-human" 2>/dev/null) && [ -n "$why" ]; then why="needs: $why"
     elif [ "$a" = gone ]; then why="gone: $impl"
     elif [ -n "$since" ] && [ $((SECONDS - since)) -ge "$GRACE" ]; then why="prompt: $who"
     elif [ "$calm" -ge $((TIMEOUT + GRACE * 2)) ]; then why="calm"
@@ -775,8 +778,8 @@ cmd_status() {
   for t in implementer reviewer; do
     [ -s "$D/$t" ] && say "$t $(cat "$D/$t") ($(tstatus "$(cat "$D/$t")"))"
   done
-  [ -e "$D/paused" ] && say "paused: $(cat "$D/paused")"
-  [ -e "$D/needs-human" ] && say "needs a person: $(cat "$D/needs-human")"
+  t=$(cat "$D/paused" 2>/dev/null) && [ -n "$t" ] && say "paused: $t"                  # one read each, as in relay wait
+  t=$(cat "$D/needs-human" 2>/dev/null) && [ -n "$t" ] && say "needs a person: $t"
   [ -e "$D/stopped" ] && say "stopped"
   return 0
 }

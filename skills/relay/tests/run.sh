@@ -823,6 +823,24 @@ test_wait_reports_what_needs_a_person_once_then_again_waits_for_it() {
   hasnt "$(cat "$TMP/a.out")" "one file or two?"
 }
 
+# A marker can be gone between a look at it and the read (the person answers a
+# pause while relay wait polls), and it is empty for an instant while it is
+# written. A folder stands in for the first: it is there, and reading it fails.
+test_wait_takes_a_marker_only_once_it_can_be_read() {
+  new_repo; loop; mkdir .relay/paused; : >.relay/needs-human
+  relay wait >"$TMP/a.out" 2>&1 & p=$!
+  sleep 1; is kill -0 $p                                        # neither is a pause or a call for a person yet
+  eq "$(cat "$TMP/a.out")" "" "output while nothing can be read"
+  rmdir .relay/paused; echo "reviewer t3 is blocked on a prompt" >.relay/needs-human
+  wait $p; eq $? 4 exit; has "$(cat "$TMP/a.out")" "reviewer t3 is blocked on a prompt"
+}
+
+test_status_takes_a_marker_only_once_it_can_be_read() {
+  new_repo; loop; mkdir .relay/paused; : >.relay/needs-human
+  out=$(relay status 2>&1); eq $? 0 exit
+  hasnt "$out" "paused"; hasnt "$out" "needs a person"; hasnt "$out" "cat:"
+}
+
 test_wait_reports_an_agent_at_a_prompt_and_a_lost_implementer() {
   new_repo; loop; export RELAY_GRACE=1
   hc set-status t2 blocked permission "run npm test?"
