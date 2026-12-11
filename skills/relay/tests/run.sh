@@ -81,7 +81,10 @@ EOF
   chmod +x "$FAKE_HC/on-send"
 }
 
+on_send() { printf '#!/bin/sh\n%s\n' "$1" >"$FAKE_HC/on-send"; chmod +x "$FAKE_HC/on-send"; }   # <sh code> run after each send
+
 sent() { [ -f "$FAKE_HC/sent.log" ] && wc -l <"$FAKE_HC/sent.log" | tr -d ' ' || echo 0; }   # how many sends so far
+now() { jq -n now; }                                                                          # seconds, with a fraction
 hook() { jq -cn --arg s "$1" --arg c "${3:-$REPO}" --argjson bg "${2:-[]}" '{session_id: $s, cwd: $c, background_tasks: $bg}'; }
 gate() { printf '%s' "$1" | relay gate 2>"$TMP/err"; echo $?; }   # prints the exit code; the message is in $TMP/err
 
@@ -156,6 +159,17 @@ test_gate_fails_open() {
   eq "$(gate 'not json')" 0 "garbage on stdin"
   eq "$(gate "$(hook SID-1 '[]' /)")" 0 "outside a repository"
   eq "$(gate '{}')" 0 "no session id"
+}
+
+test_gate_fails_open_on_internal_errors() {
+  new_repo; loop; mkdir -p "$TMP/nojq" "$TMP/noawk"
+  for c in cat dirname git sed tail tr; do ln -sf "$(command -v "$c")" "$TMP/nojq/$c"; ln -sf "$(command -v "$c")" "$TMP/noawk/$c"; done
+  ln -sf "$(command -v jq)" "$TMP/noawk/jq"
+  eq "$(printf '%s' "$(hook SID-1)" | PATH=$TMP/nojq relay gate 2>/dev/null; echo $?)" 0 "exit without jq"
+  eq "$(gate "$(hook SID-1 '[{"status":"running","command":{}}]')")" 0 "exit when the background task query fails"
+  : >.relay/round-1.sent; printf 'x\nVERDICT: FAIL\n' >.relay/review-1.md
+  eq "$(gate "$(hook SID-1)")" 2 "exit on FAIL, all tools there"
+  eq "$(printf '%s' "$(hook SID-1)" | PATH=$TMP/noawk relay gate 2>/dev/null; echo $?)" 0 "exit on FAIL without awk"
 }
 
 test_unpause_only_for_the_owning_session() {
@@ -261,6 +275,244 @@ test_review_with_the_reviewer_gone() {
   has "$out" "reviewer terminal t3 is gone"; isnt test -e .relay/round-1.sent
 }
 
+test_review_after_stop_sends_nothing() {
+  new_repo; loop; relay stop >/dev/null
+  out=$(relay review 2>&1); eq $? 2 exit; has "$out" "the loop is stopped (relay stop)"
+  eq "$(sent)" 0 "requests sent"; isnt test -e .relay/round-1.sent
+}
+
+# These start `relay review` in the background (P) and end it from outside. A
+# helper (K) frees the reviewer after 3s, so that a broken relay ends too.
+bg_review() { relay review >"$TMP/a.out" 2>&1 & P=$!; ( sleep 3; hc set-status "$(cat .relay/reviewer)" done ) & K=$!; }
+bg_exit() { wait "$P"; E=$?; kill "$K" 2>/dev/null; wait "$K" 2>/dev/null; }
+until_sent() { local i=0; while [ "$(sent)" -lt "$1" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done; }
+until_waiting() { local i=0; while [ ! -s "$FAKE_HC/wait.log" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done; }   # relay waits on a busy reviewer
+
+test_review_waiting_ends_when_the_loop_is_stopped() {
+  new_repo; loop; export RELAY_TIMEOUT=3 RELAY_GRACE=1
+  term t3 working; bg_review                                    # busy, so the request waits
+  until_waiting; relay stop >/dev/null
+  bg_exit; eq "$E" 2 "exit, stopped before the request went out"
+  eq "$(sent)" 0 "requests sent"; has "$(cat "$TMP/a.out")" "the loop is stopped"
+
+  rm .relay/stopped; hc set-status t3 idle; on_send 'case $2 in Reminder*) ;; *) hc set-status t3 working ;; esac'   # it works on the request
+  bg_review; until_sent 1; relay stop >/dev/null
+  bg_exit; eq "$E" 2 "exit, stopped while the review ran"
+  eq "$(sent)" 1 "requests sent"; has "$(cat "$TMP/a.out")" "the loop is stopped"
+}
+
+test_review_waiting_ends_when_a_new_handoff_replaces_its_loop() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; term t4 idle; export RELAY_TIMEOUT=3 RELAY_GRACE=1
+  term t3 working; : >"$FAKE_HC/hold-wait"; bg_review          # round 1 waits for a busy reviewer ...
+  until_waiting; relay start --no-kick --implementer t2 --reviewer t4 >/dev/null   # ... when a handoff names another one
+  hc set-status t3 done; rm "$FAKE_HC/hold-wait"
+  bg_exit; eq "$E" 2 "exit, round 1 not sent yet"; eq "$(sent)" 0 "requests sent"
+  has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+
+  on_send 'case $2 in Reminder*) ;; *) hc set-status "$1" working ;; esac'   # round 1 is with the reviewer ...
+  bg_review; until_sent 1; relay start --no-kick --implementer t2 --reviewer t4 >/dev/null   # ... at the next handoff
+  bg_exit; eq "$E" 2 "exit, round 1 sent"; eq "$(sent)" 1 "requests sent"
+  has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+
+  printf 'old\nVERDICT: PASS\n' >.relay/review-1.md; hc set-status t4 done   # the old review lands late
+  reviewer_writes FAIL 0.5
+  out=$(relay review); eq $? 0 exit; has "$out" "round 1 of 5, VERDICT: FAIL"
+}
+
+test_review_waiting_never_opens_a_round_of_a_newer_handoff() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; export RELAY_TIMEOUT=3 RELAY_GRACE=1
+  : >.relay/round-1.sent; printf 'x\nVERDICT: FAIL\n' >.relay/review-1.md; echo "1: fixed" >.relay/response-1.md
+  term t3 working; : >"$FAKE_HC/hold-wait"; bg_review          # round 2 waits for a busy reviewer ...
+  until_waiting; RELAY_MAX_ROUNDS=1 relay start --no-kick >/dev/null   # ... when a handoff with a cap of 1 begins
+  : >.relay/round-1.sent; printf 'y\nVERDICT: FAIL\n' >.relay/review-1.md; echo "1: no" >.relay/response-1.md   # and fails its round 1
+  hc set-status t3 done; rm "$FAKE_HC/hold-wait"
+  bg_exit; eq "$E" 2 exit; eq "$(sent)" 0 "requests sent"; isnt test -e .relay/round-2.sent
+  has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+}
+
+until_there() { local i=0; while [ ! -e "$1" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done; }
+
+# slow <command> <pattern>: with $TMP/slow first on PATH, the command stops on
+# arguments that match while $FAKE_HC/hold-<command> exists, and makes held-<command>.
+slow() {
+  mkdir -p "$TMP/slow"
+  printf '#!/bin/sh\ncase $* in %s) : >"$FAKE_HC/held-%s"; while [ -e "$FAKE_HC/hold-%s" ]; do sleep 0.1; done ;; esac\nexec %s "$@"\n' \
+    "$2" "$1" "$1" "$(command -v "$1")" >"$TMP/slow/$1"; chmod +x "$TMP/slow/$1"
+}
+
+test_review_never_mixes_two_handoffs_read_at_once() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; echo 5 >.relay/max; echo 3600 >.relay/timeout; export RELAY_GRACE=1
+  : >.relay/round-1.sent; printf 'x\nVERDICT: FAIL\n' >.relay/review-1.md; echo "1: fixed" >.relay/response-1.md
+  slow cat '*.relay/timeout'; : >"$FAKE_HC/hold-cat"
+  PATH=$TMP/slow:$PATH relay review >"$TMP/a.out" 2>&1 & p=$!
+  until_there "$FAKE_HC/held-cat"                               # the cap of this handoff is read, its timeout not yet ...
+  RELAY_MAX_ROUNDS=1 relay start --no-kick >/dev/null           # ... when a handoff with a cap of 1 begins
+  : >.relay/round-1.sent; printf 'y\nVERDICT: FAIL\n' >.relay/review-1.md; echo "1: no" >.relay/response-1.md   # and fails its round 1
+  rm "$FAKE_HC/hold-cat"; wait $p; eq $? 2 exit
+  eq "$(sent)" 0 "requests sent"; isnt test -e .relay/round-2.sent
+  has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+}
+
+test_review_never_reports_for_a_replaced_handoff() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; slow cat '*.relay/timeout'
+  for v in PASS FAIL; do
+    RELAY_MAX_ROUNDS=1 relay start --no-kick >/dev/null         # a handoff with a cap of 1
+    : >"$FAKE_HC/hold-cat"; rm -f "$FAKE_HC/held-cat"
+    PATH=$TMP/slow:$PATH relay review >"$TMP/a.out" 2>&1 & p=$!
+    until_there "$FAKE_HC/held-cat"                             # its review has read the handoff and its cap ...
+    relay start --no-kick >/dev/null                            # ... when a handoff with a cap of 5 begins
+    : >.relay/round-1.sent; printf 'x\nVERDICT: %s\n' "$v" >.relay/review-1.md   # and gets a verdict for its round 1
+    rm "$FAKE_HC/hold-cat"; wait $p; eq $? 2 "exit on $v"
+    hasnt "$(cat "$TMP/a.out")" "VERDICT: $v"; has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+  done
+}
+
+test_review_and_a_new_handoff_never_overlap() {
+  # The default grace stays: with a short one the old review may rightly remind t3 before the handoff begins.
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; term t4 idle; export RELAY_TIMEOUT=3
+  on_send "[ \"\$1\" = t4 ] && printf 'new\nVERDICT: PASS\n' >'$REPO/.relay/review-1.md'"   # only the new reviewer answers
+  slow rm '*review-1.md*'; : >"$FAKE_HC/hold-rm"
+  PATH=$TMP/slow:$PATH relay review >"$TMP/a.out" 2>&1 & p=$!
+  until_there "$FAKE_HC/held-rm"                                # it has claimed round 1 and not sent it yet ...
+  relay start --no-kick --implementer t2 --reviewer t4 >"$TMP/b.out" 2>&1 & s=$!   # ... when a handoff begins
+  sleep 0.5; eq "$(cat .relay/log 2>/dev/null | grep -c ' start: handoff ')" 0 "handoffs begun while the review acts"
+  rm "$FAKE_HC/hold-rm"; wait $p; eq $? 2 "exit of the old review"; wait $s; eq $? 0 "exit of relay start"
+  out=$(relay review); eq $? 0 "exit of the new review"; has "$out" "round 1 of 5, VERDICT: PASS"
+  eq "$(cut -f1 "$FAKE_HC/sent.log" | tr '\n' ' ')" "t3 t4 " "requests, in order"; has "$(cat .relay/review-1.md)" new
+}
+
+test_review_reminder_and_a_new_handoff_never_overlap() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; : >.relay/round-1.sent; export RELAY_GRACE=1 RELAY_TIMEOUT=30
+  : >"$FAKE_HC/hold-send"
+  relay review >"$TMP/a.out" 2>&1 & p=$!                       # the reviewer is idle without a verdict: a reminder ...
+  until_there "$FAKE_HC/held-send"
+  relay start --no-kick >"$TMP/b.out" 2>&1 & s=$!              # ... is on its way when a handoff begins
+  sleep 0.5; eq "$(cat .relay/log 2>/dev/null | grep -c ' start: handoff ')" 0 "handoffs begun while the review reminds"
+  rm "$FAKE_HC/hold-send"; wait $p; eq $? 2 "exit of the review"; wait $s; eq $? 0 "exit of relay start"
+  eq "$(sent)" 1 "reminders sent"
+}
+
+test_lock_is_never_taken_from_its_holder() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"
+  mkdir -p "$TMP/nosleep"; printf '#!/bin/sh\n' >"$TMP/nosleep/sleep"; chmod +x "$TMP/nosleep/sleep"   # waits cost no time
+  sleep 60 & h=$!; ln -s "$h" .relay/lock                       # a live holder, for longer than any wait
+  out=$(PATH=$TMP/nosleep:$PATH relay start --no-kick 2>&1); eq $? 2 "exit while a live process holds the lock"
+  has "$out" "has been held by process $h for a minute. Nothing was done"
+  eq "$(readlink .relay/lock)" "$h" "the lock, left to its holder"
+  eq "$(cat .relay/log 2>/dev/null | grep -c ' start: handoff ')" 0 "handoffs begun"
+  kill "$h"; wait "$h" 2>/dev/null                              # the holder ends without letting go
+  out=$(relay start --no-kick 2>&1); eq $? 2 "exit once the holder is gone"
+  has "$out" "which no longer runs. Nothing was done"; eq "$(readlink .relay/lock)" "$h" "the lock, left in place"
+  rm .relay/lock; relay start --no-kick >/dev/null; eq $? 0 "exit once the lock is removed"
+
+  reviewer_writes PASS; : >"$FAKE_HC/hold-send"
+  PATH=$TMP/nosleep:$PATH relay review >"$TMP/a.out" 2>&1 & p=$!
+  until_there "$FAKE_HC/held-send"                              # the review holds the lock while its request waits ...
+  sleep 60 & h=$!; rm .relay/lock; ln -s "$h" .relay/lock       # ... when another process's lock takes its place
+  rm "$FAKE_HC/hold-send"; wait $p; eq $? 2 "exit of the review, which cannot take that lock"
+  eq "$(readlink .relay/lock)" "$h" "a lock the review does not hold, left alone"
+  kill "$h"; wait "$h" 2>/dev/null; rm -f .relay/lock
+}
+
+test_review_reminder_looks_again_after_waiting_for_the_lock() {
+  new_repo; loop; export RELAY_GRACE=0 RELAY_TIMEOUT=30
+  on_send "hc set-status t3 working; ( sleep 1; printf 'ok\nVERDICT: PASS\n' >'$REPO/.relay/review-1.md'; hc set-status t3 done ) >/dev/null 2>&1 &"
+  : >"$FAKE_HC/hold-send"
+  relay review >"$TMP/a.out" 2>&1 & a=$!                        # A sends round 1 and holds the lock while it waits ...
+  until_there "$FAKE_HC/held-send"
+  relay review >"$TMP/b.out" 2>&1 & b=$!                        # ... B sees the round open and the reviewer idle, and
+  sleep 0.8; rm "$FAKE_HC/hold-send"                            # waits for the lock to remind it; A's request starts work
+  wait $a; eq $? 0 "exit of A"; wait $b; eq $? 0 "exit of B"
+  eq "$(sent)" 1 "messages sent, and no reminder to a working reviewer"
+}
+
+test_review_request_looks_again_after_waiting_for_the_lock() {
+  new_repo; loop; export RELAY_TIMEOUT=30
+  slow jq '*'; : >"$FAKE_HC/hold-jq"
+  PATH=$TMP/slow:$PATH relay review >"$TMP/b.out" 2>&1 & b=$!  # B is about to send round 1 ...
+  until_there "$FAKE_HC/held-jq"
+  : >"$FAKE_HC/hold-send"; : >"$FAKE_HC/send-fails"
+  relay review >"$TMP/a.out" 2>&1 & a=$!                        # ... when A claims it; A's request waits, then fails
+  until_there "$FAKE_HC/held-send"
+  rm "$FAKE_HC/hold-jq"; sleep 0.8                              # B sees the reviewer idle and waits for the lock
+  hc set-status t3 working; rm "$FAKE_HC/hold-send"             # meanwhile the person starts something in the review tab
+  wait $a; eq $? 4 "exit of A"; rm "$FAKE_HC/send-fails"
+  reviewer_writes PASS; sleep 0.5; hc set-status t3 done
+  wait $b; eq $? 0 "exit of B"; has "$(cat "$TMP/b.out")" "round 1 of 5, VERDICT: PASS"
+  eq "$(sent)" 1 "requests sent, none to a working reviewer"
+}
+
+test_review_waiting_on_a_round_whose_request_failed_ends() {
+  new_repo; loop; export RELAY_GRACE=0 RELAY_TIMEOUT=30
+  : >"$FAKE_HC/hold-send"; : >"$FAKE_HC/send-fails"
+  relay review >"$TMP/a.out" 2>&1 & a=$!                        # A claims round 1; its request waits, then fails ...
+  until_there "$FAKE_HC/held-send"; : >"$FAKE_HC/hold-get-t3"
+  relay review >"$TMP/b.out" 2>&1 & b=$!                        # ... while B waits on round 1 and would remind the reviewer
+  until_there "$FAKE_HC/held-get-t3"                            # B has seen round 1 open: its first look at the reviewer
+  rm "$FAKE_HC/hold-get-t3"; sleep 0.5; rm "$FAKE_HC/hold-send"
+  wait $a; eq $? 4 "exit of A"; wait $b; eq $? 2 "exit of B"
+  has "$(cat "$TMP/b.out")" "round 1 is no longer open"; eq "$(sent)" 0 "messages sent for a round that was never sent"
+}
+
+test_stop_waits_for_a_review_that_is_sending() {
+  new_repo; loop; : >"$FAKE_HC/hold-send"
+  relay review >"$TMP/a.out" 2>&1 & p=$!
+  until_there "$FAKE_HC/held-send"                              # the review holds the lock while its request waits ...
+  relay stop >/dev/null & s=$!                                  # ... when the person stops the loop
+  sleep 0.5; isnt test -e .relay/stopped
+  rm "$FAKE_HC/hold-send"; wait $s; is test -e .relay/stopped
+  wait $p; eq $? 2 "exit of the review"; has "$(cat "$TMP/a.out")" "the loop is stopped"
+}
+
+test_review_waits_for_a_handoff_to_be_set_up() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; term t4 idle; export RELAY_TIMEOUT=3 RELAY_GRACE=1
+  term t3 working; : >"$FAKE_HC/hold-wait"; bg_review          # a review waits for a busy reviewer ...
+  until_waiting; : >"$FAKE_HC/hold-get-t4"
+  relay start --no-kick --implementer t2 --reviewer t4 >"$TMP/b.out" 2>&1 & p=$!
+  until_there "$FAKE_HC/held-get-t4"                            # ... when a handoff begins; its reviewer is not recorded yet
+  hc set-status t3 done; rm "$FAKE_HC/hold-wait"                # the old reviewer is free
+  bg_exit; eq "$E" 2 "exit of the waiting review"; eq "$(sent)" 0 "requests sent"
+  has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+
+  reviewer_writes PASS
+  out=$(relay review 2>&1); eq $? 2 "exit while relay start runs"; has "$out" "relay start is setting up a handoff"
+  eq "$(sent)" 0 "requests sent"; isnt test -e .relay/round-1.sent
+  rm "$FAKE_HC/hold-get-t4"; wait $p; eq $? 0 "exit of relay start"
+  out=$(relay review); eq $? 0 "exit once the handoff is set up"; has "$out" "round 1 of 5, VERDICT: PASS"
+  eq "$(cut -f1 "$FAKE_HC/sent.log")" t4 "the reviewer of the new handoff got the request"
+}
+
+# ---- review: the timeout counts only the time the reviewer is not working ------
+
+test_review_request_waits_on_a_working_reviewer_past_the_timeout() {
+  new_repo; loop; export RELAY_TIMEOUT=1
+  term t3 working; ( sleep 1.5; hc set-status t3 done ) &      # busy with something else for longer than the timeout
+  reviewer_writes PASS
+  out=$(relay review); eq $? 0 exit
+  has "$out" "round 1 of 5, VERDICT: PASS"; eq "$(sent)" 1 "requests sent"
+}
+
+test_review_verdict_waits_on_a_working_reviewer_past_the_timeout() {
+  new_repo; loop; : >.relay/round-1.sent; export RELAY_TIMEOUT=2 RELAY_GRACE=0
+  term t3 working                                               # on the review for longer than the timeout,
+  ( sleep 2.5; hc set-status t3 blocked permission "run the tests?"   # then a prompt the person answers at once
+    sleep 0.5; hc set-status t3 working
+    sleep 0.2; printf 'ok\nVERDICT: PASS\n' >.relay/review-1.md; hc set-status t3 done ) &
+  out=$(relay review); eq $? 0 exit
+  has "$out" "round 1 of 5, VERDICT: PASS"
+  eq "$(sent)" 0 "messages sent, and no reminder to a blocked reviewer"; isnt test -e .relay/needs-human
+}
+
+test_review_gives_up_after_the_timeout_in_all_without_work() {
+  new_repo; loop; export RELAY_TIMEOUT=4 RELAY_GRACE=1
+  term t3 none; ( sleep 2.6; hc set-status t3 idle ) &         # a trust question, answered after a while,
+  on_send 'hc set-status t3 blocked permission "write the review file?"'   # then a prompt in the middle of the review
+  t0=$(now); out=$(relay review); eq $? 4 exit
+  has "$out" "no verdict for round 1: reviewer t3 is blocked on a prompt"; has "$out" "waited 4s in all"
+  is test -s .relay/needs-human; eq "$(sent)" 1 "requests sent, and no reminder to a blocked reviewer"
+  eq "$(jq -n --argjson t "$t0" 'now - $t < 6')" true "under 6s"   # one limit for the whole call; one for each wait would take 6.6s
+}
+
 test_verdict_line_forms() {
   new_repo; loop; : >.relay/round-1.sent
   for v in 'VERDICT: PASS' '**VERDICT: PASS**' 'VERDICT: PASS.' '> VERDICT: PASS' '## VERDICT: PASS' '`VERDICT: PASS`' \
@@ -348,6 +600,44 @@ test_start_never_takes_another_repositorys_agents() {
   out=$(relay start --no-kick 2>&1); hasnt "$out" "started now"   # its own are found again
 }
 
+# hc takes a name of 32 characters at most. The fake hc refuses a longer one,
+# as the real hc does, so a start that succeeds here used names that fit.
+long_repo() { # <this terminal's tab name>: a repository whose folder name is long
+  new_repo; tabs "$1=t1"
+  mkdir -p "$TMP/x$N/dashboard-services" && cd "$TMP/x$N/dashboard-services" || exit 2
+  git init -q . && git commit -q --allow-empty -m init; spec
+}
+
+test_start_names_its_agents_within_what_hc_allows() {
+  long_repo "#345 - Design"
+  out=$(relay start --no-kick 2>&1); eq $? 0 "exit with a three-digit issue"
+  has "$out" "started now: implementer reviewer"
+  is grep -qE -- "--name relay-dashboard-[0-9a-f]{4}-345-impl " "$FAKE_HC/run.log"
+  is grep -qE -- "--name relay-dashboard-[0-9a-f]{4}-345-review " "$FAKE_HC/run.log"
+  long_repo "#123456 - Design"
+  out=$(relay start --no-kick 2>&1); eq $? 0 "exit with a six-digit issue"
+  is grep -qE -- "--name relay-dashboa-[0-9a-f]{4}-123456-impl " "$FAKE_HC/run.log"
+  is grep -qE -- "--name relay-dashboa-[0-9a-f]{4}-123456-review " "$FAKE_HC/run.log"   # 32 characters
+}
+
+test_start_keeps_a_name_that_already_fits() {
+  long_repo "#7 - Design"   # relay-dashboard-se-<hash>-7-review is 32 characters, so nothing is cut
+  relay start --no-kick >/dev/null 2>&1; eq $? 0 exit
+  is grep -qE -- "--name relay-dashboard-se-[0-9a-f]{4}-7-impl " "$FAKE_HC/run.log"
+  is grep -qE -- "--name relay-dashboard-se-[0-9a-f]{4}-7-review " "$FAKE_HC/run.log"
+}
+
+test_start_says_why_hc_would_not_start_an_agent() {
+  new_repo; spec; tabs "Design=t1"
+  echo '{"error":{"kind":"busy","message":"the core is shutting down"}}' >"$FAKE_HC/run-fails"
+  out=$(relay start --no-kick 2>&1); eq $? 2 exit
+  has "$out" "could not start the implementer"
+  has "$out" "the core is shutting down"; hasnt "$out" '{"error"'   # hc's message, not its raw JSON
+  echo 'hc: no such shell' >"$FAKE_HC/run-fails"
+  out=$(relay start --no-kick 2>&1); eq $? 2 exit
+  has "$out" "hc: no such shell"                                    # plain text is shown as it is
+}
+
 test_start_kicks_with_a_typed_slash_command() {
   new_repo; spec; term t2 "done"; term t3 idle; tabs "Design=t1" "Implement=t2" "Review=t3"
   printf '#!/bin/sh\n[ "$2" = "/relay build" ] && echo SID-9 >"%s/.relay/session"\n' "$REPO" >"$FAKE_HC/on-send"
@@ -414,6 +704,27 @@ test_config_file_is_read_not_run_and_the_environment_wins() {
   isnt test -e ran
 }
 
+test_config_keeps_quotes_and_spaces_inside_a_value() {
+  new_repo; tabs "Design=t1"; mkdir -p "$XDG_CONFIG_HOME/relay"
+  cat >"$XDG_CONFIG_HOME/relay/config" <<'EOF'
+RELAY_IMPL_CMD="claude" --append-system-prompt "be  brief"
+RELAY_REVIEW_CMD='codex -c model="o  3"'
+EOF
+  out=$(relay who)
+  has "$out" 'start would run: "claude" --append-system-prompt "be  brief"'
+  has "$out" 'start would run: codex -c model="o  3"'
+}
+
+test_config_the_cap_and_timeout_of_the_handoff_win_over_the_environment() {
+  new_repo; loop; echo 1 >.relay/max; echo 1 >.relay/timeout; export RELAY_MAX_ROUNDS=9 RELAY_TIMEOUT=60
+  term t3 none
+  s0=$SECONDS; out=$(relay review); eq $? 4 "exit, reviewer silent"
+  is test $((SECONDS - s0)) -lt 10                             # the 1s of the handoff, not the 60s of this tab
+  hc set-status t3 idle; reviewer_writes FAIL
+  out=$(relay review); eq $? 3 "exit at the cap of the handoff"; has "$out" "round cap reached (1 rounds"
+  eq "$(gate "$(hook SID-1)")" 0 "gate at the cap of the handoff"
+}
+
 test_doctor_ready() {
   new_repo; tabs "Design=t1"; export RELAY_SHELL=/bin/sh RELAY_IMPL_CMD='ls -l' RELAY_REVIEW_CMD='cat'
   out=$(CLAUDE_CODE_SESSION_ID=S relay doctor 2>&1); eq $? 0 exit
@@ -435,6 +746,115 @@ test_doctor_names_what_is_missing() {
   out=$(relay doctor 2>&1); eq $? 2 "exit, no hc"; has "$out" "FAIL  hc is not on PATH"
 }
 
+# ---- wait: the design tab follows the loop ----------------------------------------
+
+state() { find .relay -type f -exec cksum {} + | sort; }   # every file in .relay/, to show that a command changed nothing
+
+test_wait_reports_a_pass_with_the_implementers_report_and_changes_nothing() {
+  new_repo; loop; term t2 done
+  : >.relay/round-1.sent; printf 'fine\nVERDICT: PASS\n' >.relay/review-1.md; echo "built it, nothing left open" >.relay/report.md
+  was=$(state); out=$(relay wait); eq $? 0 exit; eq "$(state)" "$was" ".relay/ after relay wait"
+  has "$out" "the loop passed: round 1 of 5"; has "$out" "built it, nothing left open"
+  has "$out" "check the result yourself"; eq "$(sent)" 0 "messages sent"
+}
+
+test_wait_returns_only_when_the_loop_ends_and_the_report_is_written() {
+  new_repo; loop; export RELAY_GRACE=1
+  : >.relay/round-1.sent; printf 'x\nVERDICT: FAIL\n' >.relay/review-1.md   # a failed round with rounds left: the loop goes on
+  ( sleep 1.2; : >.relay/round-2.sent; printf 'ok\nVERDICT: PASS\n' >.relay/review-2.md   # round 2 passes, and the
+    sleep 0.8; echo "two rounds" >.relay/report.md; hc set-status t2 done ) &              # implementer writes its report
+  t0=$(now); out=$(relay wait); eq $? 0 exit
+  has "$out" "the loop passed: round 2 of 5"; has "$out" "two rounds"
+  eq "$(jq -n --argjson t "$t0" 'now - $t > 1.9')" true "returned once the report was there"
+}
+
+test_wait_says_so_when_the_implementer_left_no_report() {
+  new_repo; loop; export RELAY_GRACE=1; term t2 done
+  : >.relay/round-1.sent; printf 'fine\nVERDICT: PASS\n' >.relay/review-1.md
+  out=$(relay wait); eq $? 0 exit; has "$out" "wrote no .relay/report.md"; has "$out" "its tab (t2)"
+}
+
+test_wait_reports_the_round_cap() {
+  new_repo; loop; echo 1 >.relay/max; term t2 done; echo "still open: the race" >.relay/report.md
+  : >.relay/round-1.sent; printf 'x\nBLOCKER a:1: bad\nVERDICT: FAIL\n' >.relay/review-1.md
+  out=$(relay wait); eq $? 3 exit
+  has "$out" "stopped at the round cap: round 1 of 1 is still FAIL"; has "$out" "still open: the race"
+}
+
+test_wait_reports_what_needs_a_person_once_then_again_waits_for_it() {
+  new_repo; loop; relay pause "one file or two?" >/dev/null
+  out=$(relay wait); eq $? 4 "exit on a pause"
+  has "$out" "one file or two?"; has "$out" "implement tab (t2)"; has "$out" "relay wait --again"
+  relay wait --again >"$TMP/a.out" 2>&1 & p=$!                  # the pause it already reported is not reported twice ...
+  sleep 1; is kill -0 $p
+  rm .relay/paused; echo "reviewer t3 is blocked on a prompt" >.relay/needs-human   # ... the next thing to need a person is
+  wait $p; eq $? 4 "exit on needs-human"; has "$(cat "$TMP/a.out")" "reviewer t3 is blocked on a prompt"
+  hasnt "$(cat "$TMP/a.out")" "one file or two?"
+}
+
+test_wait_reports_an_agent_at_a_prompt_and_a_lost_implementer() {
+  new_repo; loop; export RELAY_GRACE=1
+  hc set-status t2 blocked permission "run npm test?"
+  out=$(relay wait); eq $? 4 "exit on a blocked implementer"
+  has "$out" "implementer t2 is at a prompt only a person can answer"; has "$out" "run npm test?"
+  hc set-status t2 working; hc set-status t3 blocked permission "write the review?"
+  out=$(relay wait); eq $? 4 "exit on a blocked reviewer"; has "$out" "reviewer t3 is at a prompt only a person can answer"
+  hc set-status t3 idle; rm "$FAKE_HC/terms/t2.json"
+  out=$(relay wait); eq $? 4 "exit on a lost implementer"; has "$out" "implementer terminal t2 is gone"
+}
+
+test_wait_reports_a_loop_that_no_longer_moves() {
+  new_repo; loop; echo 1 >.relay/timeout; export RELAY_GRACE=1; term t2 done   # neither agent works, and nothing says why
+  : >.relay/round-1.sent; printf 'x\nVERDICT: FAIL\n' >.relay/review-1.md
+  out=$(relay wait); eq $? 4 exit; has "$out" "neither agent has worked for 1s"
+}
+
+test_wait_ends_with_its_loop() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"
+  relay wait >"$TMP/a.out" 2>&1 & p=$!
+  sleep 0.6; relay stop >/dev/null; wait $p; eq $? 2 "exit after relay stop"; has "$(cat "$TMP/a.out")" "the loop was stopped"
+
+  rm .relay/stopped; : >"$FAKE_HC/hold-get-t2"
+  relay wait >"$TMP/a.out" 2>&1 & p=$!
+  until_there "$FAKE_HC/held-get-t2"; rm "$FAKE_HC/hold-get-t2"   # it is following this handoff ...
+  relay start --no-kick >/dev/null                              # ... when the next one begins
+  wait $p; eq $? 2 "exit after a new handoff"; has "$(cat "$TMP/a.out")" "a new handoff (relay start) has replaced the loop"
+}
+
+test_wait_needs_a_loop() {
+  new_repo; out=$(relay wait 2>&1); eq $? 2 exit; has "$out" "no loop here"
+}
+
+test_start_archives_the_implementers_report() {
+  new_repo; loop; tabs "Design=t1" "Implement=t2" "Review=t3"; echo "the old report" >.relay/report.md
+  relay start --no-kick >/dev/null; isnt test -e .relay/report.md
+  has "$(cat .relay/history/*/report.md 2>/dev/null)" "the old report"
+}
+
+# ---- what relay changes ---------------------------------------------------------
+
+files() { # every path and checksum that relay may not change
+  { find "$TMP" -maxdepth 1 -type f -exec cksum {} +
+    find "$REPO" "$HOME" "$XDG_CONFIG_HOME" "$HERE/.." \( -path "$REPO/.relay" -o -path "$REPO/.git/info/exclude" \) -prune \
+      -o -print -type f -exec cksum {} +; } | sort
+}
+
+test_writes_only_in_relay_the_exclude_file_and_the_layout() {
+  new_repo; spec; tabs "#7 Foo - Design=t1"; reviewer_writes PASS
+  export RELAY_SHELL=/bin/sh RELAY_IMPL_CMD=ls RELAY_REVIEW_CMD=cat
+  echo a >tracked && git add tracked && git commit -qm tracked
+  touch -t 202001010000 tracked                                 # a stale index entry, which a plain git status rewrites
+  printf '*.log' >.git/info/exclude                             # the person's own line, with no newline at the end
+  mkdir -p "$XDG_CONFIG_HOME/relay"; echo RELAY_GRACE=5 >"$XDG_CONFIG_HOME/relay/config"
+  files >"$FAKE_HC/files.before"
+  { relay start --no-kick; HC_TERMINAL_ID=t102 CLAUDE_CODE_SESSION_ID=S relay claim; relay review; relay status
+    relay who; relay pause "which one?"; relay wait; hook S | relay unpause; hook S | relay gate; relay stop
+    relay wait; relay tab t1 Extra; relay doctor; } >/dev/null 2>&1
+  files >"$FAKE_HC/files.after"; eq "$(diff "$FAKE_HC/files.before" "$FAKE_HC/files.after")" "" "changes outside .relay/"
+  eq "$(cat .git/info/exclude)" "$(printf '*.log\n.relay/')" ".git/info/exclude"
+  is grep -q '"Extra"' "$FAKE_HC/doc.json"; is test -s .relay/review-1.md
+}
+
 # ---- run ----------------------------------------------------------------------
 
 ran=0
@@ -442,6 +862,9 @@ for f in $(declare -F | awk '{print $3}' | grep '^test_'); do
   case $f in *"${1:-}"*) ;; *) continue ;; esac
   NAME=${f#test_}; before=$FAILS
   $f
+  # Whatever the test, relay types only into a terminal that is idle or done.
+  CHECKS=$((CHECKS + 1))
+  [ ! -s "${FAKE_HC:-}/unsafe.log" ] || no "typed into a terminal that was not idle or done: $(cat "$FAKE_HC/unsafe.log")"
   ran=$((ran + 1))
   [ "$FAILS" -eq "$before" ] && echo "ok    $NAME"
 done

@@ -35,8 +35,19 @@ Follow the section its first word names. With no arguments, follow **handoff**.
    reviewer have not seen this conversation, so the file carries everything
    they need:
    - **Goal**: what to build and why, in a few sentences.
-   - **Acceptance criteria**: a numbered list. Each one can be checked.
+   - **Acceptance criteria**: a numbered list. Each one can be checked and
+     says which cases it covers. The reviewer holds the change to every case
+     a criterion's words include, so `never`, `every` and `always` are for
+     what must hold without exception.
+   - **Assumptions**: how the result will be used, only where that changes
+     what must be built or tested: who runs it, on what, one at a time or
+     several at once, how much. Mark each `stated` (the user said so) or
+     `assumed` (your reading). The reviewer tests within these and no
+     further.
    - **Constraints**: decisions already made here, and the reason for each.
+     A limit on size names what the work may add: commands, files, settings,
+     dependencies. A line count is met by packing lines, so it limits
+     nothing.
    - **Out of scope**: what to leave alone.
    - **Verification commands**: the exact commands and what passing looks like.
    - **Context**: files, issue and PR links, findings from this conversation.
@@ -44,12 +55,32 @@ Follow the section its first word names. With no arguments, follow **handoff**.
 
    When the plan already lives elsewhere, such as an issue comment, link it
    and still copy the criteria and commands into the file.
-2. Run `relay start`. When the user named the terminals to use, add
+2. Check that the spec's verification commands can do their job on this
+   machine. The check is three quick looks, about a minute in all:
+   - every tool a command names is installed (`command -v`);
+   - two commands meant to cover different things (two shells, two versions,
+     two platforms) resolve to different programs here;
+   - a command that already works without the new code still runs.
+
+   Then write under the commands what they leave uncovered. The implementer
+   and the reviewer test the work. This step only makes sure the commands
+   are able to, so it builds and rehearses nothing.
+3. Run `relay start`. When the user named the terminals to use, add
    `--implementer <terminal>` and `--reviewer <terminal>`.
-3. Tell the user in three lines or fewer what `relay start` printed, then
-   stop. The loop runs in the other tabs. Do not implement or wait for it.
-   When `relay start` fails, give its message as it is. `relay doctor` shows
-   what this setup is missing.
+4. Tell the user in three lines or fewer what `relay start` printed, and in
+   one more line the assumptions you marked `assumed`, so they can correct
+   them. When `relay start` fails, give its message as it is and stop.
+   `relay doctor` shows what this setup is missing.
+5. Run `relay wait` with the Bash tool's `run_in_background` set, then end
+   your turn. The loop runs in the other tabs: do not implement, and do not
+   watch them. The output of `relay wait` arrives as a new turn when the loop
+   ends or needs a person, and names your next step:
+   - **The loop ended.** Check the result yourself before you report: rerun
+     the spec's verification commands and read the diff, the last review and
+     the implementer's report. Then tell the user the verdict and rounds,
+     what changed, what your check found, and what is theirs to decide.
+   - **A person is needed.** Tell the user what is waiting for them and in
+     which tab, then run `relay wait --again` in the background.
 
 ## build: you are the implement tab
 
@@ -58,15 +89,27 @@ Follow the section its first word names. With no arguments, follow **handoff**.
    to work.
 3. Implement the spec, then run every verification command in it.
 4. Run `relay review` with the Bash tool's `run_in_background` set, then end
-   your turn. A review can take an hour. Its output arrives as a new turn:
-   the full review and the next step.
-5. On `VERDICT: FAIL`, check each BLOCKER against the code. Fix it, or rebut
-   it with evidence when it is wrong. Write `.relay/response-N.md` for that
-   round N, one line per finding: fixed and how, or disputed and why. Rerun
-   the verification commands, then go back to step 4.
-6. On `VERDICT: PASS`, or when `relay review` reports the round cap, give the
-   user your final report: what was built, how many rounds, findings left
-   open, and what is theirs to do. Push, merge or post only if the spec says to.
+   your turn. A review can take an hour or more: `relay review` waits as long
+   as the reviewer is working. Its output arrives as a new turn: the full
+   review and the next step.
+5. On `VERDICT: FAIL`, take each BLOCKER in this order:
+   - Check it against the code. When it is wrong, rebut it with evidence.
+   - When fixing it needs something the spec does not mention (a lock, a
+     cache, a new file, command, setting or dependency) or breaks one of its
+     constraints, the choice is the user's, however sure you are. A spec
+     that does not forbid a thing has not asked for it. Run
+     `relay pause "<the finding in one line>. Options: <A>, <B>. I recommend
+     <A> because <reason>."` and stop. Their answer resumes the loop.
+   - Otherwise fix it. A finding shows one failing case: find every path
+     with the same cause and fix them all in this round.
+
+   Then write `.relay/response-N.md` for that round N, one line per finding:
+   fixed and how, with the other paths you checked for the same cause; or
+   disputed and why. Rerun the verification commands and go back to step 4.
+6. On `VERDICT: PASS`, or when `relay review` reports the round cap, write
+   your final report to `.relay/report.md` and give it to the user: what was
+   built, how many rounds, findings left open, and what is theirs to do. The
+   design tab reads that file. Push, merge or post only if the spec says to.
 
 Other outcomes:
 

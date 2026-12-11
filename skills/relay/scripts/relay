@@ -8,22 +8,23 @@ set -u
 SKILL_DIR=$(cd "$(dirname "$0")/.." && pwd)
 ME=${HC_TERMINAL_ID:-}
 
-# A setting comes from the environment, else from the user's config file, else
-# from the default here. The file holds KEY=value lines. It is read as text
-# and never run.
+# A setting comes from the environment, else from the user's config file (KEY=value
+# lines, read as text and never run), else from the default here.
 CONF=${XDG_CONFIG_HOME:-${HOME:-}/.config}/relay/config
 conf() { # <KEY> <default>
-  local v=${!1:-}
+  local v=${!1:-} i
   if [ -z "$v" ] && [ -r "$CONF" ]; then
     v=$(sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | sed -E 's/[[:space:]]+$//' | tail -1)
-    case $v in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
+    case $v in   # quotes around the whole value go, quotes inside it stay
+      \"*\") i=${v#\"}; i=${i%\"}; case $i in *\"*) ;; *) v=$i ;; esac ;;
+      \'*\') i=${v#\'}; i=${i%\'}; case $i in *\'*) ;; *) v=$i ;; esac ;; esac
   fi
   printf '%s' "${v:-$2}"
 }
 num() { case $1 in '' | *[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }   # a whole number, else the default
 
 MAX=$(num "$(conf RELAY_MAX_ROUNDS 5)" 5)           # review rounds before the loop gives up
-TIMEOUT=$(num "$(conf RELAY_TIMEOUT 3600)" 3600)    # seconds one `relay review` call waits
+TIMEOUT=$(num "$(conf RELAY_TIMEOUT 3600)" 3600)    # seconds one `relay review` call waits on a reviewer that is not working
 GRACE=$(num "$(conf RELAY_GRACE 30)" 30)            # seconds an idle reviewer gets before a re-ask
 BOOT=$(num "$(conf RELAY_BOOT_WAIT 60)" 60)         # seconds `start` gives a new or busy implementer to become free
 POLL=$(conf RELAY_POLL 3)                           # seconds between looks at the review file
@@ -46,11 +47,10 @@ repo() {
   D=$R/.relay
 }
 
-# The cap and timeout chosen at handoff hold in every tab, whatever its
-# environment. A variable set in this process still wins.
+# The cap and timeout chosen at handoff hold in every tab, whatever its environment.
 load_cfg() {
-  [ -n "${RELAY_MAX_ROUNDS:-}" ] || { [ -s "$D/max" ] && MAX=$(num "$(cat "$D/max")" "$MAX"); }
-  [ -n "${RELAY_TIMEOUT:-}" ] || { [ -s "$D/timeout" ] && TIMEOUT=$(num "$(cat "$D/timeout")" "$TIMEOUT"); }
+  [ -s "$D/max" ] && MAX=$(num "$(cat "$D/max")" "$MAX")
+  [ -s "$D/timeout" ] && TIMEOUT=$(num "$(cat "$D/timeout")" "$TIMEOUT")
   return 0
 }
 
@@ -156,16 +156,34 @@ add_tab() { # <terminal> <tab name>: put it in a new tab of my space
 # the role, else a terminal an earlier handoff started. Leaves IMPL or REV
 # empty when there is none.
 resolve() {
+  local issue room folder
   MYTAB=$(my_tab)
   TOKEN=$(printf '%s' "$MYTAB" | grep -oE '#[0-9]+' | head -1)
-  # Folder name, a hash of the full path so that two repositories with alike
-  # names never share agents, then the feature number.
-  SLUG=$(basename "$R" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | cut -c1-12)-$(printf '%s' "$R" | cksum | awk '{ printf "%04x", $1 % 65536 }')$(printf '%s' "$TOKEN" | tr '#' '-' | cut -c1-7)
+  # An agent's terminal is named relay-<folder>-<hash><-issue>-impl or -review.
+  # The hash is of the full path, so two repositories with alike names never
+  # share agents. hc takes a name of 32 characters at most, which leaves the
+  # folder and the issue 14 between them beside the longer ending. A folder
+  # keeps its first twelve whenever they fit, so the agents an earlier handoff
+  # started are found again. It is cut shorter only when they do not fit.
+  issue=$(printf '%s' "$TOKEN" | tr '#' '-' | cut -c1-7)
+  room=$((14 - ${#issue}))
+  folder=$(basename "$R" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | cut -c1-12)
+  [ ${#folder} -le "$room" ] || folder=$(printf '%s' "$folder" | cut -c1-"$room" | sed 's/-*$//')
+  SLUG=$folder-$(printf '%s' "$R" | cksum | awk '{ printf "%04x", $1 % 65536 }')$issue
   PREFIX=$(printf '%s' "$MYTAB" | sed -E 's/[[:space:]]*[-:|]*[[:space:]]*[Dd]esign[[:space:]]*$//')
   [ -n "$IMPL" ] || IMPL=$(find_tab "$IMPL_TAB")
   [ -n "$REV" ] || REV=$(find_tab "$REVIEW_TAB")
   [ -n "$IMPL" ] || { [ "$(tstatus "relay-$SLUG-impl")" = gone ] || IMPL=relay-$SLUG-impl; }
   [ -n "$REV" ] || { [ "$(tstatus "relay-$SLUG-review")" = gone ] || REV=relay-$SLUG-review; }
+}
+
+# Start an agent in a terminal of its own, or stop with what hc said. hc's
+# reason is the only clue to a refusal that relay doctor cannot see.
+start_term() { # <role> <name> <command>
+  local out why
+  out=$(hc run --bg --no-parent --name "$2" --cwd "$R" -- "$RUN_SHELL" -lic "exec $3" 2>&1) && return 0
+  why=$(printf '%s' "$out" | jq -r '.error.message? // empty' 2>/dev/null)
+  die "could not start the $1 ($3): ${why:-${out:-hc gave no reason}}. relay doctor checks the rest of this setup"
 }
 
 # ---- rounds ---------------------------------------------------------------
@@ -182,52 +200,132 @@ latest_round() {
 }
 
 # PASS or FAIL when the last non-blank line of a review says so, else nothing.
+# It runs in $( ), so pipefail stays here: a failed stage is an error.
 verdict() {
   [ -s "$1" ] || return 0
+  set -o pipefail
   awk 'NF { l = $0 } END { print l }' "$1" | tr -d '*`\r' |
     sed -E 's/^[[:space:]#>]+//; s/[[:space:].]+$//' |
     sed -n -E 's/^VERDICT: (PASS|FAIL)$/\1/p'
 }
 
 ask_reviewer() { # <round> [again]
-  local n=$1 base msg prev=$(($1 - 1))
-  base=$(cut -c1-12 "$D/base")
-  msg="relay review, round $n of $MAX. Follow .relay/REVIEWER.md. The spec is .relay/GOAL.md and the change is everything since commit $base, uncommitted and untracked files included."
+  local n=$1 msg prev=$(($1 - 1))
+  msg="relay review, round $n of $MAX. Follow .relay/REVIEWER.md. The spec is .relay/GOAL.md and the change is everything since commit $BASE, uncommitted and untracked files included."
   [ "$n" -gt 1 ] && msg="$msg The implementer's reply to round $prev is .relay/response-$prev.md."
   msg="$msg Write the review to .relay/review-$n.md and end it with the line VERDICT: PASS or VERDICT: FAIL."
   [ "${2:-}" = again ] && msg="Reminder, .relay/review-$n.md still has no final VERDICT line. $msg"
   hc send "$REV" "$msg" >/dev/null 2>&1
 }
 
-# Wait until review-N.md carries a verdict. Never opens a round. Sets WHY and
-# returns 4 when the reviewer cannot finish without a person.
+# One relay review gives up after TIMEOUT seconds, in all, on a reviewer that
+# is not working: at a prompt, silent, or idle without a verdict. Time the
+# reviewer spends working never counts, so a long review is never abandoned.
+WAITED=0   # seconds this call has waited on a reviewer that was not working
+WAS=""     # the reviewer's status at the last look
+
+# S becomes the reviewer's status. The time since the last look is added to
+# WAITED unless the reviewer was working then.
+look() {
+  S=$(tstatus "$REV")
+  case $WAS in working | "") ;; *) WAITED=$((WAITED + SECONDS - LAST)) ;; esac
+  LAST=$SECONDS
+  WAS=$S
+}
+
+# The id of the current handoff: the one in the last "start: handoff" line of
+# the log. A handoff counts once its "start: implementer" line shows both
+# terminals recorded; until then this prints "-". A log from before handoffs
+# had ids prints nothing, and such a loop carries on as before.
+handoff() {
+  awk '
+    $3 == "start:" && $4 == "handoff" { id = $5; sub(/,$/, "", id); ok = 0 }
+    $3 == "start:" && $4 == "implementer" { ok = 1 }
+    END { print (id == "" || ok) ? id : "-" }' "$D/log" 2>/dev/null
+}
+
+# A short lock shared by start, stop and review: a link named for its holder's
+# process id, made in one step. A call holds it for the moment it changes or
+# reports state, never across a wait on an agent. Only its holder removes it
+# and a waiter never takes it over: a lock whose holder has died, or that is
+# held for a minute, stops the waiter with a message for a person.
+lock() {
+  local tries=0 holder
+  [ -z "${LOCKED:-}" ] || return 0
+  # A directory here would swallow the link, so that is never taken for free.
+  until [ ! -d "$D/lock" ] && ln -s "$$" "$D/lock" 2>/dev/null; do
+    # Read the holder twice: one that let go and exited in between is not a dead holder.
+    if holder=$(readlink "$D/lock" 2>/dev/null) && ! kill -0 "$holder" 2>/dev/null &&
+      [ "$(readlink "$D/lock" 2>/dev/null)" = "$holder" ]; then
+      die "$D/lock was left by process $holder, which no longer runs. Nothing was done. If no relay command is running, remove $D/lock and run this again"
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 120 ] || die "$D/lock has been held by process ${holder:-?} for a minute. Nothing was done. Run this again once it is free"
+    sleep 0.5
+  done
+  LOCKED=1
+  trap unlock EXIT
+}
+
+unlock() {
+  [ -z "${LOCKED:-}" ] || [ "$(readlink "$D/lock" 2>/dev/null)" != "$$" ] || rm -f "$D/lock"
+  LOCKED=""
+}
+
+# Hold the lock while this call's handoff is still the current one.
+own() { lock; alive; }
+
+# A wait ends with its loop: relay stop, or a new handoff.
+alive() {
+  [ ! -e "$D/stopped" ] || die "the loop is stopped (relay stop), so relay review sends nothing and waits for nothing. Tell the user, then stop. Typing /relay build in the implement tab picks the loop up again"
+  [ "$(handoff)" = "$H" ] || die "a new handoff (relay start) has replaced the loop this relay review was for. It stops here and sends nothing more. Run relay status to see the loop as it is now"
+}
+
+need_person() { # <round> <what happened> <what running relay review again does>: record why, exit 4
+  own
+  echo "$WHY" >"$D/needs-human"
+  log "round $1: $2, $WHY"
+  say "$2: $WHY."
+  [ "$WAITED" -lt "$TIMEOUT" ] || say "This call has waited ${TIMEOUT}s in all on a reviewer that was not working, which is the limit. Time it spends working does not count."
+  say "A person needs to look at the review tab. Tell the user in one line and stop. Running relay review again $3."
+  exit 4
+}
+
+# Wait for a verdict in review-N.md; opens no round. Returns 4 with WHY when a person is needed.
 wait_verdict() {
-  local n=$1 f="$D/review-$1.md" t0=$SECONDS idle="" s
-  WHY=""
+  local n=$1 f="$D/review-$1.md" idle=""; WHY=""
   while :; do
+    look    # before the file: a reviewer writes its review, then ends its turn
+    alive
+    [ -e "$D/round-$n.sent" ] || die "round $n is no longer open: its request could not be sent. Run relay review again to send it"
     [ -n "$(verdict "$f")" ] && return 0
-    s=$(tstatus "$REV")
-    if [ $((SECONDS - t0)) -ge "$TIMEOUT" ]; then
-      case $s in
-        blocked) WHY="reviewer $REV is blocked on a prompt only a person can answer $(tmsg "$REV")" ;;
-        working) WHY="reviewer $REV is still working after ${TIMEOUT}s" ;;
-        *) WHY="reviewer $REV is $s and wrote no verdict in ${TIMEOUT}s" ;;
-      esac
+    if [ "$S" != working ] && [ "$WAITED" -ge "$TIMEOUT" ]; then
+      WHY="reviewer $REV is $S and has written no verdict"
+      [ "$S" != blocked ] || WHY="reviewer $REV is blocked on a prompt only a person can answer $(tmsg "$REV")"
       return 4
     fi
-    case $s in
+    case $S in
       working) idle=""; hc wait --timeout 30 "$REV" >/dev/null 2>&1 || sleep 5 ;;
       idle | done)
         [ -n "$idle" ] || idle=$SECONDS
         if [ $((SECONDS - idle)) -ge "$GRACE" ]; then
-          # Only one waiter may re-ask, and only once per round.
+          # One waiter may remind the reviewer, once per round. Getting the lock
+          # can take time, so look again once it is held: remind only a reviewer
+          # that is still free, of a round still open and still without a verdict.
+          own; look
+          if { [ "$S" != idle ] && [ "$S" != done ]; } || [ -n "$(verdict "$f")" ] || [ ! -e "$D/round-$n.sent" ]; then
+            unlock
+            continue
+          fi
           if (set -o noclobber; : >"$D/round-$n.reasked") 2>/dev/null; then
             log "round $n: reviewer idle without a verdict, asking again"
-            ask_reviewer "$n" again; idle=""
+            ask_reviewer "$n" again
+            idle=""
           elif [ $((SECONDS - idle)) -ge $((GRACE * 4)) ]; then
             WHY="reviewer $REV finished twice without writing a verdict to .relay/review-$n.md"
             return 4
           fi
+          unlock
         fi
         sleep "$POLL" ;;
       gone) WHY="reviewer terminal $REV is gone"; return 4 ;;
@@ -238,6 +336,7 @@ wait_verdict() {
 
 report() { # <round>: print the review and the next step; exit 0 or 3
   local n=$1 v
+  own
   v=$(verdict "$D/review-$n.md")
   log "round $n: VERDICT $v"
   echo "relay: round $n of $MAX, VERDICT: $v"
@@ -245,14 +344,14 @@ report() { # <round>: print the review and the next step; exit 0 or 3
   cat "$D/review-$n.md"
   echo "-----"
   if [ "$v" = PASS ]; then
-    echo "relay: the review passed. The loop is complete. Give the user your final report."
+    echo "relay: the review passed. The loop is complete. Write your final report to .relay/report.md and give it to the user."
     exit 0
   fi
   if [ "$n" -ge "$MAX" ]; then
-    echo "relay: round cap reached ($MAX rounds, still FAIL). Do not ask for another review. Tell the user what is still open and stop."
+    echo "relay: round cap reached ($MAX rounds, still FAIL). Do not ask for another review. Write what is still open to .relay/report.md, tell the user and stop."
     exit 3
   fi
-  echo "relay: next: check each BLOCKER against the code, fix it or rebut it, write .relay/response-$n.md, rerun the verification commands, then run relay review again."
+  echo "relay: next: check each BLOCKER against the code, fix its cause on every path that has it or rebut it, write .relay/response-$n.md, rerun the verification commands, then run relay review again."
   exit 0
 }
 
@@ -277,11 +376,17 @@ cmd_start() {
   f=$(git -C "$R" rev-parse --git-path info/exclude)
   case $f in /*) ;; *) f=$R/$f ;; esac
   mkdir -p "$(dirname "$f")"
-  grep -qxF '.relay/' "$f" 2>/dev/null || echo '.relay/' >>"$f"
+  grep -qxF '.relay/' "$f" 2>/dev/null || { [ -z "$(tail -c 1 "$f" 2>/dev/null)" ] || echo; echo '.relay/'; } >>"$f"
 
-  # A new handoff starts at round 1. Earlier rounds are kept under history/.
+  # A new handoff starts at round 1. Its log line comes first: from that
+  # moment a relay review or relay wait of the earlier handoff stops, and none
+  # uses this one until the terminals are recorded further down. The line is
+  # written under the lock, so it never lands in the middle of a send.
+  lock
+  log "start: handoff $(newid), base $(git -C "$R" rev-parse HEAD | cut -c1-12), cap $MAX"
+  unlock
   ts=$(date '+%Y%m%d-%H%M%S')
-  for f in "$D"/round-*.sent "$D"/round-*.reasked "$D"/review-*.md "$D"/response-*.md; do
+  for f in "$D"/round-*.sent "$D"/round-*.reasked "$D"/review-*.md "$D"/response-*.md "$D"/report.md; do
     [ -e "$f" ] || continue
     mkdir -p "$D/history/$ts" && mv "$f" "$D/history/$ts/"
   done
@@ -289,21 +394,18 @@ cmd_start() {
   git -C "$R" rev-parse HEAD >"$D/base"
   echo "$MAX" >"$D/max"; echo "$TIMEOUT" >"$D/timeout"
   cp "$SKILL_DIR/reviewer-brief.md" "$D/REVIEWER.md"
-  log "start: base $(cut -c1-12 "$D/base"), cap $MAX"
 
   # Use the terminals this feature already has. Start the missing ones.
   resolve; impl=$IMPL; rev=$REV
   if [ -z "$impl" ] && [ "$create" = 1 ]; then
     name=relay-$SLUG-impl
-    hc run --bg --no-parent --name "$name" --cwd "$R" -- "$RUN_SHELL" -lic "exec $IMPL_CMD" >/dev/null 2>&1 ||
-      die "could not start the implementer ($IMPL_CMD). Run relay doctor"
+    start_term implementer "$name" "$IMPL_CMD"
     impl=$name; made="$made implementer"
     add_tab "$impl" "${PREFIX:+$PREFIX - }Implement" || say "note: $impl is running but could not be placed in a tab (hc attach $impl)"
   fi
   if [ -z "$rev" ] && [ "$create" = 1 ]; then
     name=relay-$SLUG-review
-    hc run --bg --no-parent --name "$name" --cwd "$R" -- "$RUN_SHELL" -lic "exec $REVIEW_CMD" >/dev/null 2>&1 ||
-      die "could not start the reviewer ($REVIEW_CMD). Run relay doctor"
+    start_term reviewer "$name" "$REVIEW_CMD"
     rev=$name; made="$made reviewer"
     add_tab "$rev" "${PREFIX:+$PREFIX - }Review" || say "note: $rev is running but could not be placed in a tab (hc attach $rev)"
   fi
@@ -315,7 +417,7 @@ cmd_start() {
   [ "$impl" != "$rev" ] || die "implementer and reviewer are the same terminal ($impl)"
   [ "$impl" != "$ME" ] && [ "$rev" != "$ME" ] || die "this terminal cannot be its own implementer or reviewer"
   echo "$impl" >"$D/implementer"; echo "$rev" >"$D/reviewer"
-  log "start: implementer $impl, reviewer $rev${made:+, started:$made}"
+  log "start: implementer $impl, reviewer $rev${made:+, started:$made}"   # the handoff is complete: reviews may use it
 
   say "spec .relay/GOAL.md, base $(cut -c1-12 "$D/base"), cap $MAX rounds"
   # New agents need a moment to boot. The whole wait stays well under the two
@@ -330,7 +432,7 @@ cmd_start() {
     say "note: reviewer $rev is not ready ($(tstatus "$rev")). It may be showing a first-run prompt such as a trust question: open its tab and answer it. The first review waits for that." ;;
   esac
   say "implementer $impl ($(tstatus "$impl")), reviewer $rev ($(tstatus "$rev"))${made:+, started now:$made}"
-  [ -z "$(git -C "$R" status --porcelain 2>/dev/null)" ] ||
+  [ -z "$(git --no-optional-locks -C "$R" status --porcelain 2>/dev/null)" ] ||   # reads, never rewrites the index
     say "note: the working tree already has uncommitted changes; the reviewer will see them as part of this change"
 
   [ "$kick" = 1 ] || { say "not kicked (--no-kick). To start: type /relay build in the implement tab"; return 0; }
@@ -363,8 +465,12 @@ cmd_claim() {
 
 cmd_review() {
   local n v prev
-  need hc; need jq; repo; load_cfg
+  need hc; need jq; repo
+  H=$(handoff)   # read first: all read after it is its own, or alive stops the call
+  [ "$H" != - ] || die "relay start is setting up a handoff, or stopped half way. relay review acts on no half-written loop: once relay start has finished, run relay review again. If it failed, run relay start again from the design tab"
+  load_cfg
   [ -s "$D/GOAL.md" ] && [ -s "$D/base" ] || die "no loop here. The design tab runs /relay handoff first"
+  BASE=$(cut -c1-12 "$D/base")
   REV=$(cat "$D/reviewer" 2>/dev/null)
   [ -n "$REV" ] || die "no reviewer recorded. Run relay start from the design tab"
   rm -f "$D/needs-human" "$D/paused"
@@ -381,56 +487,61 @@ cmd_review() {
     [ "$prev" -eq 0 ] || [ -s "$D/response-$prev.md" ] ||
       die "write .relay/response-$prev.md first: one line per finding of round $prev, fixed (how) or disputed (why)"
     [ "$(tstatus "$REV")" != gone ] || die "reviewer terminal $REV is gone. Run relay start from the design tab"
-    # Type only into a reviewer that says it is free. While it is busy, the
-    # request waits, so that it starts a turn of its own. While it sits at a
-    # prompt, or reports nothing, the request waits too: typing there could
-    # answer a question that is the person's to answer.
-    local t0=$SECONDS s
+    # Type only into a reviewer that says it is free. While it is busy the
+    # request waits, however long, so that it starts a turn of its own. While
+    # it sits at a prompt, or reports nothing, the request waits too: typing
+    # there could answer a question that is the person's to answer.
     while :; do
-      s=$(tstatus "$REV")
-      case $s in idle | done) break ;; esac
-      if [ "$s" = gone ] || [ $((SECONDS - t0)) -ge "$TIMEOUT" ]; then
-        case $s in
+      look
+      alive   # after the look, so that nothing is sent for a loop that ended meanwhile
+      case $S in
+        idle | done)
+          # Free. Getting the lock can take time, so look again once it is
+          # held. Go on when the reviewer is still free, or when another caller
+          # sent round N meanwhile: this call then waits on that round.
+          own; look
+          if [ "$S" = idle ] || [ "$S" = done ] || [ -e "$D/round-$n.sent" ]; then break; fi
+          unlock
+          continue ;;
+        working)
+          hc wait --timeout 30 "$REV" >/dev/null 2>&1 || sleep 5
+          continue ;;
+      esac
+      if [ "$S" = gone ] || [ "$WAITED" -ge "$TIMEOUT" ]; then
+        case $S in
           gone) WHY="reviewer terminal $REV is gone" ;;
           blocked) WHY="reviewer $REV is blocked on a prompt only a person can answer $(tmsg "$REV")" ;;
-          working) WHY="reviewer $REV is still busy with something else after ${TIMEOUT}s" ;;
           none) WHY="reviewer $REV reports no status to hc, so relay will not type into it. It may be showing a first-run prompt such as a trust question" ;;
-          *) WHY="reviewer $REV is in state $s" ;;
+          *) WHY="reviewer $REV is in state $S" ;;
         esac
-        echo "$WHY" >"$D/needs-human"; log "round $n: not sent, $WHY"
-        say "round $n was not sent: $WHY."
-        say "A person needs to look at the review tab. Tell the user in one line and stop. Running relay review again tries again."
-        exit 4
+        need_person "$n" "round $n was not sent" "tries again"
       fi
-      if [ "$s" = working ]; then hc wait --timeout 30 "$REV" >/dev/null 2>&1 || sleep 5; else sleep "$POLL"; fi
+      sleep "$POLL"
     done
-    # Creating the marker is the claim on round N. A second caller that loses
-    # this race only waits.
+    # The lock is held. Creating the marker is the claim on round N: a caller
+    # that finds it there only waits. A review file already present was left
+    # by an earlier handoff's reviewer, so it goes before the request does.
     if ! (set -o noclobber; : >"$D/round-$n.sent") 2>/dev/null; then
       say "round $n is already with the reviewer. Waiting for its verdict, no new round opened."
-    elif ! ask_reviewer "$n"; then
+    elif ! { rm -f "$D/review-$n.md" "$D/round-$n.reasked"; ask_reviewer "$n"; }; then
       rm -f "$D/round-$n.sent"
       WHY="could not type the request into reviewer $REV ($(tstatus "$REV") $(tmsg "$REV"))"
-      echo "$WHY" >"$D/needs-human"; log "round $n: $WHY"
-      say "$WHY. A person needs to look at the review tab. Run relay review again afterwards."
-      exit 4
+      need_person "$n" "round $n was not sent" "tries again"
     else
       log "round $n: sent to $REV"
-      say "round $n of $MAX sent to reviewer $REV. Waiting for its verdict."
+      say "round $n of $MAX sent to reviewer $REV. Waiting for its verdict, for as long as the reviewer is working."
     fi
+    unlock
   fi
 
   if wait_verdict "$n"; then report "$n"; fi
-  echo "$WHY" >"$D/needs-human"; log "round $n: $WHY"
-  say "no verdict for round $n: $WHY."
-  say "A person needs to look at the review tab. Tell the user in one line and stop. Running relay review again keeps waiting on the same round."
-  exit 4
+  need_person "$n" "no verdict for round $n" "keeps waiting on the same round"
 }
 
 # Stop hook. Lets the session that claimed the loop stop only when the loop is
 # finished, parked, or still waiting on a review. Any error lets it stop.
 cmd_gate() {
-  local in sid cwd n v
+  local in sid cwd n v bg
   in=$(cat) || exit 0
   command -v jq >/dev/null 2>&1 || exit 0
   sid=$(printf '%s' "$in" | jq -r '.session_id // empty' 2>/dev/null) || exit 0
@@ -442,7 +553,9 @@ cmd_gate() {
   load_cfg
   [ -e "$D/stopped" ] || [ -e "$D/paused" ] || [ -e "$D/needs-human" ] && exit 0
   # A review still running in the background will start the next turn itself.
-  printf '%s' "$in" | jq -e '[.background_tasks[]? | select(.status == "running" and ((.command // "") | test("relay\"? +review")))] | length > 0' >/dev/null 2>&1 && exit 0
+  # Only a plain "false" goes on: an error in the query lets the session stop.
+  bg=$(printf '%s' "$in" | jq '[.background_tasks[]? | select(.status == "running" and ((.command // "") | test("relay\"? +review")))] | length > 0' 2>/dev/null) || exit 0
+  [ "$bg" = false ] || exit 0
   n=$(latest_round) || exit 0
   if [ "$n" -eq 0 ]; then
     echo "relay: the loop is not finished. No review has been requested yet. Finish the work in .relay/GOAL.md, run its verification commands, then run relay review with run_in_background set and end your turn. To ask the user something only they can decide, run relay pause \"<question>\" first." >&2
@@ -485,8 +598,88 @@ cmd_pause() {
 
 cmd_stop() {
   repo; [ -d "$D" ] || die "no loop here"
-  : >"$D/stopped"; rm -f "$D/session" "$D/paused"; log "stopped"
-  say "loop released. Nothing holds this session any more. Reviews so far stay in .relay/."
+  lock; : >"$D/stopped"; rm -f "$D/session" "$D/paused"; log "stopped"
+  say "loop released. Nothing holds this session any more, and a relay review that is waiting ends. Reviews so far stay in .relay/."
+}
+
+# The loop ended. The implementer writes its report after the verdict: it gets
+# a moment to start on it, and as long as it is working, within limits.
+wait_end() { # <round> <PASS|FAIL>: print the outcome and the design tab's next step; exit 0 or 3
+  local n=$1 t0=$SECONDS impl
+  impl=$(cat "$D/implementer" 2>/dev/null)
+  while [ ! -s "$D/report.md" ] && [ $((SECONDS - t0)) -lt $((GRACE * 10)) ]; do
+    [ "$(tstatus "$impl")" = working ] || [ $((SECONDS - t0)) -lt "$GRACE" ] || break
+    sleep "$POLL"
+  done
+  if [ "$2" = PASS ]; then say "the loop passed: round $n of $MAX, VERDICT: PASS."
+  else say "the loop stopped at the round cap: round $n of $MAX is still FAIL. The open findings are in .relay/review-$n.md."; fi
+  if [ -s "$D/report.md" ]; then
+    echo "----- .relay/report.md, the implementer's final report -----"; cat "$D/report.md"; echo "-----"
+  else
+    say "the implementer wrote no .relay/report.md. Its final report is in its tab ($impl)."
+  fi
+  say "next: check the result yourself before you tell the user. Rerun the verification commands in .relay/GOAL.md, and read git diff --stat $(cut -c1-12 "$D/base") and .relay/review-$n.md. Then tell the user the verdict and the rounds, what changed, what your own check found, and what is left for them to decide. Change, commit and push nothing unless they ask."
+  [ "$2" = PASS ] && exit 0
+  exit 3
+}
+
+# For the design tab: wait until the loop ends or needs a person, then print
+# what happened and the next step. It changes nothing. With --again, whatever
+# already waits on a person when the call begins was reported before, so the
+# call waits for that to be dealt with and reports the next change.
+cmd_wait() {
+  local again=${1:-} n v impl rev a b who why seen=- first=1 calm=0 last=$SECONDS since=""
+  need hc; need jq; repo
+  H=$(handoff)
+  [ "$H" != - ] || die "relay start is setting up a handoff, or stopped half way. Run relay wait once relay start has finished"
+  [ -s "$D/GOAL.md" ] && [ -s "$D/base" ] || die "no loop here. The design tab runs /relay handoff first"
+  load_cfg
+  while :; do
+    [ "$(handoff)" = "$H" ] || die "a new handoff (relay start) has replaced the loop this relay wait was for. Run relay wait again to follow the new one"
+    [ ! -e "$D/stopped" ] || die "the loop was stopped (relay stop). Tell the user in one line. There is nothing more to wait for"
+    n=$(latest_round); v=""; [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
+    if [ "$v" = PASS ] || { [ "$v" = FAIL ] && [ "$n" -ge "$MAX" ]; }; then wait_end "$n" "$v"; fi
+
+    impl=$(cat "$D/implementer" 2>/dev/null); rev=$(cat "$D/reviewer" 2>/dev/null)
+    a=$(tstatus "$impl"); b=$(tstatus "$rev")
+    # Time with neither agent working counts towards the limit, as in relay
+    # review, which gets a little longer so that it is the first to say why.
+    if [ "$a" = working ] || [ "$b" = working ]; then calm=0; else calm=$((calm + SECONDS - last)); fi
+    last=$SECONDS
+    who=""; [ "$b" != blocked ] || who="reviewer $rev"; [ "$a" != blocked ] || who="implementer $impl"
+    if [ -z "$who" ]; then since=""; elif [ -z "$since" ]; then since=$SECONDS; fi
+
+    why=""
+    if [ -e "$D/paused" ]; then why="paused: $(cat "$D/paused")"
+    elif [ -e "$D/needs-human" ]; then why="needs: $(cat "$D/needs-human")"
+    elif [ "$a" = gone ]; then why="gone: $impl"
+    elif [ -n "$since" ] && [ $((SECONDS - since)) -ge "$GRACE" ]; then why="prompt: $who"
+    elif [ "$calm" -ge $((TIMEOUT + GRACE * 2)) ]; then why="calm"
+    fi
+    if [ -n "$first" ]; then first=""; [ "$again" != --again ] || seen=$why; fi
+    if [ "$why" != "$seen" ]; then
+      seen=-
+      case $why in
+        paused:*)
+          say "the implementer paused with a question for the user: ${why#paused: }"
+          say "Give the user the question as it stands, its options included, then the answer you would give from what you know of the design. They answer by typing in the implement tab ($impl)." ;;
+        needs:*)
+          say "the loop needs a person: ${why#needs: }."
+          say "Tell the user to look at the review tab ($rev), then to type continue in the implement tab ($impl)." ;;
+        gone:*)
+          say "implementer terminal $impl is gone, so nothing drives the loop."
+          say "Tell the user. Typing /relay build in a new implement tab picks the loop up, and a new handoff starts it over." ;;
+        prompt:*)
+          say "$who is at a prompt only a person can answer $(tmsg "${who#* }")."
+          say "Tell the user to answer it in that tab." ;;
+        calm)
+          say "neither agent has worked for ${TIMEOUT}s and the loop is not finished (round $n of $MAX)."
+          say "Tell the user to look at the implement tab ($impl). Typing continue there picks the loop up." ;;
+      esac
+      [ -z "$why" ] || { say "Then run relay wait --again, in the background: it waits until this is dealt with and reports the next change."; exit 4; }
+    fi
+    sleep "$POLL"
+  done
 }
 
 cmd_status() {
@@ -580,7 +773,7 @@ cmd_doctor() {
   if [ -r "$CONF" ]; then ok "config: $CONF"; else ok "config: none at $CONF, using the defaults"; fi
   [ "$(cd "$SKILL_DIR" && pwd -P)" = "$(cd "${HOME:-/}/.claude/skills/relay" 2>/dev/null && pwd -P)" ] ||
     warn "the skill is at $SKILL_DIR, not ~/.claude/skills/relay: the hooks then depend on Claude Code setting CLAUDE_PLUGIN_ROOT"
-  say "cap $MAX rounds, up to ${TIMEOUT}s per review"
+  say "cap $MAX rounds, up to ${TIMEOUT}s per review of waiting on a reviewer that is not working (time it spends working does not count)"
   [ "$BAD" = 0 ] || { say "not ready: fix the FAIL lines above"; exit 2; }
   say "ready"
 }
@@ -596,6 +789,7 @@ case ${1:-} in
   unpause) cmd_unpause ;;
   pause) shift; cmd_pause "$@" ;;
   stop) cmd_stop ;;
+  wait) shift; cmd_wait "$@" ;;
   status) cmd_status ;;
-  *) echo "usage: relay start [--implementer T] [--reviewer T] [--no-kick] [--no-create] | claim | review | pause \"<question>\" | stop | status | who | doctor | tab <terminal> <name>" >&2; exit 2 ;;
+  *) echo "usage: relay start [--implementer T] [--reviewer T] [--no-kick] [--no-create] | wait [--again] | claim | review | pause \"<question>\" | stop | status | who | doctor | tab <terminal> <name>" >&2; exit 2 ;;
 esac

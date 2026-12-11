@@ -56,20 +56,28 @@ never answers such a prompt for you:
 
 That is the only command per feature. The handoff:
 
-- writes the spec to `.relay/GOAL.md` from your conversation,
+- writes the spec to `.relay/GOAL.md` from your conversation, and tells you
+  which assumptions about its use it made on its own, so you can correct
+  them,
 - finds the implement and review tabs of that space, or starts the missing
   ones in new tabs,
-- types `/relay build` into the implement tab.
+- types `/relay build` into the implement tab,
+- waits in the background, and comes back to you in the design tab when the
+  loop ends or needs you. At the end it checks the result itself first: it
+  reruns the spec's verification commands and reads the diff and the
+  implementer's report.
 
 The implement tab then builds, asks for a review, fixes or rebuts the
 findings, and asks again. It ends with a final report on `VERDICT: PASS`, or
-at the round cap (5 by default).
+at the round cap (5 by default). When a finding can only be fixed with
+something the spec never mentioned, such as a lock or a new file, it pauses
+and asks you rather than deciding on its own.
 
 ### Stepping in
 
 | You want to | Do |
 |---|---|
-| See where the loop is | `/relay status` in any tab of that repository |
+| See where the loop is | `/relay status` in any Claude Code tab of that repository |
 | Tell the implementer something | Type in its tab. The loop carries on from there. |
 | Answer a question it paused on | Type the answer in its tab. That ends the pause. |
 | Unblock the reviewer | Answer its prompt in the review tab. If the implementer has already told you it needs you, also type `continue` in its tab. |
@@ -94,7 +102,8 @@ changes nothing.
 
 Agents that relay starts are hc terminals with names like
 `relay-myrepo-3fa2-42-impl`: folder, a hash of its path, the issue number,
-the role. A later handoff finds them again by that name.
+the role. A later handoff finds them again by that name. hc takes a name of
+32 characters at most, so a long folder name is cut shorter to fit.
 
 Relay also works from an hc terminal that is in no herdr app tab. It then
 starts the agents without tabs and prints their names for `hc attach`.
@@ -103,8 +112,10 @@ A tab that is reused keeps its conversation. Relay never clears a session.
 
 ## Settings
 
-Settings live in `~/.config/relay/config` as `KEY=value` lines. An environment
-variable of the same name wins. The file is read as text and never executed.
+Settings live in `~/.config/relay/config` (`$XDG_CONFIG_HOME/relay/config`
+when that is set) as `KEY=value` lines. An environment variable of the same
+name wins. The file is read as text and never executed. Quotes around a whole
+value are dropped; quotes and spaces inside it are kept.
 
 ```
 RELAY_IMPL_CMD=claude --model opus --effort xhigh
@@ -117,7 +128,7 @@ RELAY_MAX_ROUNDS=4
 | `RELAY_IMPL_CMD` | `claude` | Command that starts a new implementer |
 | `RELAY_REVIEW_CMD` | `codex --no-daemon -s workspace-write` | Command that starts a new reviewer |
 | `RELAY_MAX_ROUNDS` | `5` | Review rounds before the loop gives up |
-| `RELAY_TIMEOUT` | `3600` | Seconds the implementer waits for one review |
+| `RELAY_TIMEOUT` | `3600` | Seconds one `relay review` waits, in all, on a reviewer that is not working (at a prompt, silent, or idle without a verdict) before it asks for a person. Time the reviewer spends working does not count. |
 | `RELAY_GRACE` | `30` | Seconds an idle reviewer gets before it is asked once more |
 | `RELAY_BOOT_WAIT` | `60` | Seconds a handoff gives a new or busy implementer to become free |
 | `RELAY_SHELL` | `$SHELL` | Shell that starts the agents, as a login shell |
@@ -127,7 +138,8 @@ RELAY_MAX_ROUNDS=4
 
 The two commands only apply when relay starts an agent. A tab you already
 opened keeps whatever you started in it. The round cap and the timeout are
-fixed at handoff and stored in `.relay/`, so every tab agrees on them.
+fixed at handoff and stored in `.relay/`, so every tab agrees on them,
+whatever its own environment.
 
 Things to know when you change the commands:
 
@@ -158,15 +170,17 @@ Design tab (Claude)          Implement tab (Claude)            Review tab (Codex
     records base commit, cap
     finds or starts both tabs
     types "/relay build" ──▶ relay claim (records session id)
-  reports and stops          builds to GOAL.md
-                             relay review (in background)
+  reports, then relay wait   builds to GOAL.md
+    (in background)          relay review (in background)
                                creates round-1.sent
                                hc send ──────────────────────▶ reads REVIEWER.md, GOAL.md, the diff
                                polls review-1.md ◀──────────── writes review-1.md, last line VERDICT
                              new turn: the review text
                              FAIL: fix, write response-1.md,
                                    relay review again (round 2)
-                             PASS or cap: final report
+                             PASS or cap: final report,
+  new turn: checks the ◀────── written to report.md
+  result and tells you
 ```
 
 Four mechanisms keep it running with nobody typing:
@@ -176,8 +190,10 @@ Four mechanisms keep it running with nobody typing:
    `<hc from="t4">` and Claude Code does not run it as a command.
 2. **The background wait.** The implementer runs `relay review` in the
    background and ends its turn. The script returns once the review file has
-   a verdict. Claude Code starts a new turn when a background command ends,
-   and the script's output is the next instruction.
+   a verdict, however long the reviewer works on it. Claude Code starts a new
+   turn when a background command ends, and the script's output is the next
+   instruction. The design tab does the same with `relay wait`, which
+   returns when the loop ends or needs a person.
 3. **The gate.** The skill registers a Stop hook that runs `relay gate` each
    time the implement session tries to end a turn. While the loop is
    unfinished the gate refuses and names the next step. It lets the session
@@ -192,16 +208,19 @@ Four mechanisms keep it running with nobody typing:
 
 | File | Meaning |
 |---|---|
-| `GOAL.md` | The spec: goal, acceptance criteria, constraints, verification commands |
+| `GOAL.md` | The spec: goal, acceptance criteria, assumptions about use, constraints, verification commands |
 | `REVIEWER.md` | The reviewer's rules, copied from `reviewer-brief.md` at each handoff |
 | `base`, `max`, `timeout` | Base commit, round cap and wait limit of this handoff |
 | `implementer`, `reviewer`, `session` | The two terminals and the Claude Code session that owns the loop |
 | `round-N.sent` | Round N was sent to the reviewer |
+| `round-N.reasked` | The reviewer of round N was reminded once |
 | `review-N.md` | The review. Its last line is the verdict. |
 | `response-N.md` | The implementer's reply to review N, required before round N+1 |
 | `paused`, `needs-human`, `stopped` | Why the loop is resting |
-| `log` | One line per event |
-| `history/` | Rounds of earlier handoffs |
+| `lock` | A link to the process that holds it, for a moment, while `relay start` begins a handoff, `relay stop` ends the loop, or `relay review` sends, reminds or reports, so they never overlap. Only its holder removes it. |
+| `log` | One line per event. A handoff's first line carries a random id. `relay review` uses a handoff only once its line `start: implementer …` shows both terminals recorded, and a review from an earlier handoff stops when it sees a newer one. |
+| `report.md` | The implementer's final report, written when the loop ends. `relay wait` shows it to the design tab. |
+| `history/` | Rounds and reports of earlier handoffs |
 
 `.relay/` is added to `.git/info/exclude`, so it never shows up in
 `git status` and nothing is added to your `.gitignore`. Outside the
@@ -217,12 +236,21 @@ repository, relay writes one thing: new tabs in the herdr app's layout.
 | `relay claim` | implement tab | Makes this Claude Code session the owner of the loop |
 | `relay review` | implement tab | Opens the next round or waits on the open one, prints the review |
 | `relay pause "<question>"` | implement tab | Lets the session stop to ask you something |
-| `relay stop` | anyone | Ends the loop. Reviews stay in `.relay/`. |
+| `relay stop` | anyone | Ends the loop, and a `relay review` that is waiting. Reviews stay in `.relay/`. |
+| `relay wait [--again]` | design tab | Returns when the loop ends or needs a person, with what happened and the next step. `--again` first waits out what it already reported. Changes nothing. |
 | `relay status`, `relay who`, `relay doctor` | anyone | Read-only reports |
 | `relay tab <terminal> <name>` | anyone | Puts an hc terminal in a new tab of this space |
 
-`relay review` exits 0 with a verdict, 2 on a setup error, 3 at the round
-cap, and 4 when a person is needed.
+`relay review` exits 0 with a verdict, 2 on a setup error or when the loop
+was stopped or handed off again, 3 at the round cap, and 4 when a person is
+needed. `relay wait` uses the same codes: 0 for a pass, 3 at the round cap, 4
+when a person is needed, 2 when the loop was stopped or handed off again.
+
+`relay wait` says a person is needed when the implementer paused with a
+question, when `relay review` gave up on the reviewer, when either agent has
+sat at a prompt for `RELAY_GRACE` seconds, when the implementer's terminal is
+gone, or when neither agent has worked for a little over `RELAY_TIMEOUT`
+seconds in a loop that is not finished.
 
 ### Status reports
 
@@ -248,11 +276,17 @@ supported: the review request is never sent.
 | `implementer … is waiting on a prompt only a person can answer` | A trust or permission question is showing there | Answer it in the implement tab, then hand off again |
 | `implementer … reports no status to hc` | It is still starting, or this agent sends no status | Look at its tab and hand off again, or type `/relay build` there |
 | `note: reviewer … is not ready` | The reviewer shows a first-run prompt | Answer it in the review tab. The first review waits for that. |
-| `round N was not sent: reviewer …` | The reviewer was not free for the whole wait, one hour by default | Look at the review tab, then type `continue` in the implement tab |
-| `no verdict for round N: reviewer … is blocked` | The reviewer needs a person in the middle of a review | Answer in the review tab, then type `continue` in the implement tab |
+| `round N was not sent: reviewer …` | The reviewer sat at a prompt or reported no status for an hour in all (`RELAY_TIMEOUT`), or is gone. Time it spends working does not count. | Look at the review tab, then type `continue` in the implement tab |
+| `no verdict for round N: reviewer … is blocked` | The reviewer needs a person in the middle of a review, and relay has waited on it for an hour in all | Answer in the review tab, then type `continue` in the implement tab |
+| `no verdict for round N: reviewer … finished twice` | The reviewer ended its turn twice, once after a reminder, without writing the review | Look at the review tab, then type `continue` in the implement tab |
+| `the loop is stopped` or `a new handoff … has replaced the loop` | `relay stop` or a new handoff ended the loop this review was for | Nothing. `/relay build` in the implement tab picks a stopped loop up again. |
+| `relay start is setting up a handoff, or stopped half way` | A review was asked for while `relay start` ran, or after it failed | When `relay start` has finished, type `continue` in the implement tab. If it failed, hand off again. |
+| `.relay/lock was left by process …, which no longer runs` | A relay command was killed while it held the lock. Nothing was done. | If no relay command is running, remove `.relay/lock` and run the command again |
+| `round N is no longer open` | Another `relay review` could not send round N and withdrew it | Run `relay review` again |
 | `write .relay/response-N.md first` | The implementer asked for a review without answering the last one | Nothing. It writes the reply and asks again. |
 | `round cap reached` | Still FAIL after the last round | Read the final report and decide |
 | `could not be placed in a tab` | The terminal runs, but the app layout could not be changed | `hc attach <terminal>` |
+| `could not start the implementer` or `the reviewer` | hc refused to start the terminal. Its own reason follows the command. | Fix what hc names, then hand off again |
 
 ## Limits
 
@@ -272,12 +306,21 @@ From this folder:
 ```sh
 bash tests/run.sh          # every test
 bash tests/run.sh gate     # only tests whose name contains "gate"
+bash tests/linux.sh 3      # every test, three times each on Debian and Alpine (needs docker)
 ```
+
+Run `tests/linux.sh` before you publish a change. On a Mac, `bash` is often
+the same 3.2 as `/bin/bash`, so a pass there says nothing about a newer bash,
+GNU tools or busybox. Several of the tests start processes that race each
+other, and a test that depends on timing can pass on one system every time
+and fail on another, which is why the helper takes a repeat count.
 
 The tests run the real script against a stand-in `hc` (`tests/fake-hc`) in
 throwaway repositories. They never reach a real herdr core, your settings or
-your projects. They cover the gate, the round logic, tab matching, starting
-agents, settings and `relay doctor`. What they cannot cover is the behaviour
+your projects. They cover the gate, the round logic, the review timeout, the
+design tab's wait, tab matching, starting agents, settings, `relay doctor`, and that relay writes
+nowhere else than it says. Every test also checks that relay typed only into
+terminals that were idle or done. What they cannot cover is the behaviour
 of the real CLIs, so after a change to how agents are started or messaged,
 run one real loop in a scratch repository.
 

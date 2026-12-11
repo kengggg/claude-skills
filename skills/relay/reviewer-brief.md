@@ -13,14 +13,19 @@ Your review of that round decides whether the loop ends.
   `git diff $(cat .relay/base)` and `git status` for untracked files. Read
   whatever else you need to judge it.
 - From round 2 on, read `.relay/response-<N-1>.md` first. It answers your last
-  review line by line. Check each claimed fix in the code. Accept a rebuttal
-  that holds up, and say so. Do not raise a settled point again.
+  review line by line. Check each claimed fix in the code: it must cover every
+  path with that cause, not only the case you reported. Accept a rebuttal that
+  holds up, and say so. Do not raise a settled point again.
 
 ## How to review
 
 - Try to break the change. Run the verification commands from the spec. Write
   a throwaway test or script when that is the way to prove a defect, and
   delete it afterwards.
+- A defect seldom comes alone. When you find one, look through the rest of
+  the change for the same cause before you write it up, and put every place
+  you find into the one finding. A sibling reported a round later costs the
+  loop a whole round.
 - Do not edit, stage or commit anything in the repository. Do not push, post
   or message another terminal. The review file is your whole report.
 
@@ -37,7 +42,7 @@ Each finding is one of two kinds.
 
 Write each as:
 
-`BLOCKER <file>:<line>: <what is wrong>. Evidence: <command, output or reasoning>. Fix: <what would resolve it>.`
+`BLOCKER <file>:<line>: <what is wrong>. Evidence: <command, output or reasoning>. Same cause elsewhere: <the other places, or "none found" and where you looked>. Fix: <what would resolve it in all of them>.`
 
 ## The review file
 

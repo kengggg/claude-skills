@@ -5,11 +5,25 @@
 #   terms/<address>.json  what `hc get <t> --json` prints for that terminal
 #   doc.json              {"version": N, "value": {...}}, the app layout document
 #   sent.log              one line per send: target <TAB> tagged|typed <TAB> text
-#   run.log               one line per run: its arguments
+#   unsafe.log            one line per send to a terminal that was not idle or done:
+#                         target <TAB> its status <TAB> text. A send to a blocked
+#                         terminal is refused, as the real hc does.
+#   wait.log              one line per wait: its arguments
+#   hold-wait             while present, a wait does not return
+#   hold-send             while present, a send does not start; held-send shows one waits
+#   hold-get-<terminal>   while present, `get` of that terminal does not return;
+#                         held-get-<terminal> shows that one is held
+#   run.log               one line per run that started a terminal: its arguments.
+#                         A name the real hc refuses (over 32 characters, or
+#                         other than a-z 0-9 - _) is refused here too.
+#   run-fails             when present, every run is refused with its content as the error
 #   on-send               optional program run after each send, with: target text
 #   send-fails            when present, every send fails
 #   conflict-once         when present, the next doc.set loses to another writer
 #   run-status            status a terminal started by `run` reports (default idle)
+#
+# `hc set-status <terminal> <state|none> [kind msg]` is for the tests only: it
+# changes what a terminal reports, in one atomic write.
 
 set -u
 F=${FAKE_HC:?fake hc needs FAKE_HC}
@@ -30,26 +44,46 @@ case $cmd in
   --version) echo "hc 0.0.0-fake" ;;
   ls) exit 0 ;;
   get)
+    [ -e "$F/hold-get-${1:-}" ] && : >"$F/held-get-$1"
+    while [ -e "$F/hold-get-${1:-}" ]; do sleep 0.1; done
     f=$(find_term "${1:-}") || { echo "no terminal ${1:-}" >&2; exit 3; }
     cat "$f" ;;
   send)
+    [ -e "$F/hold-send" ] && : >"$F/held-send"
+    while [ -e "$F/hold-send" ]; do sleep 0.1; done
     [ -e "$F/send-fails" ] && exit 9
     f=$(find_term "${1:-}") || exit 3
     a=$(jq -r .address "$f")
+    s=$(jq -r '.status.state // "none"' "$f")
+    case $s in idle | done) ;; *) printf '%s\t%s\t%s\n' "$a" "$s" "$2" >>"$F/unsafe.log" ;; esac
+    [ "$s" = blocked ] && exit 1
     how=typed; [ -n "${HC_TERMINAL_ID:-}" ] && how=tagged
     printf '%s\t%s\t%s\n' "$a" "$how" "$2" >>"$F/sent.log"
     [ -x "$F/on-send" ] && "$F/on-send" "$a" "$2"
     exit 0 ;;
-  wait) sleep 0.2 ;;
+  wait)
+    echo "$*" >>"$F/wait.log"
+    while [ -e "$F/hold-wait" ]; do sleep 0.1; done
+    sleep 0.2 ;;
+  set-status)
+    f=$(find_term "${1:-}") || exit 3
+    jq -c --arg s "$2" --arg k "${3:-}" --arg m "${4:-}" '.status = (if $s == "none" then null
+      else {state: $s} + (if $k == "" then {} else {kind: $k, msg: $m} end) end)' "$f" >"$F/$$.new" && mv "$F/$$.new" "$f" ;;
   exec)
     [ "${1:-}" = -- ] && shift
     "$@" ;;
   run)
-    echo "$*" >>"$F/run.log"
-    name=""
+    args=$*; name=""
     while [ $# -gt 0 ]; do
       case $1 in --name) name=$2; shift 2 ;; --) break ;; *) shift ;; esac
     done
+    # What the real hc refuses, this refuses too, and starts nothing.
+    [ ! -s "$F/run-fails" ] || { cat "$F/run-fails" >&2; exit 6; }
+    if [ -n "$name" ] && ! printf '%s' "$name" | LC_ALL=C grep -qE '^[a-z0-9][a-z0-9_-]{0,31}$'; then
+      printf '{"error":{"kind":"invalid_params","message":"bad name \\"%s\\": use 1-32 of a-z 0-9 - _"}}\n' "$name" >&2
+      exit 6
+    fi
+    echo "$args" >>"$F/run.log"
     a=t$(( $(ls "$F/terms" | wc -l) + 101 ))
     s=idle; [ -s "$F/run-status" ] && s=$(cat "$F/run-status")
     jq -n --arg a "$a" --arg n "$name" --arg s "$s" \
