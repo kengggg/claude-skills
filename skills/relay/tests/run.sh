@@ -28,7 +28,8 @@ PATH=$SEALED
 [ "$(command -v hc)" = "$TMP/bin/hc" ] || { echo "a real hc is still on PATH; refusing to run"; exit 2; }
 
 for v in $(env | sed -n 's/^\(RELAY_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
-unset CLAUDE_CODE_SESSION_ID CLAUDE_PLUGIN_ROOT HC_SCOPE
+unset CLAUDE_CODE_SESSION_ID CLAUDE_PLUGIN_ROOT HC_SCOPE CLAUDE_CONFIG_DIR
+export FAKE_HC_PID=$$   # the process of every fake terminal: this runner, which every relay call descends from
 export HOME=$TMP/home GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid
 
@@ -38,6 +39,7 @@ N=0
 new_repo() { # a fresh repository and a fresh fake hc; this terminal is t1
   for v in $(env | sed -n 's/^\(RELAY_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
   PATH=$SEALED
+  unset CLAUDE_CONFIG_DIR
   N=$((N + 1)); REPO=$TMP/r$N
   export FAKE_HC=$TMP/hc$N XDG_CONFIG_HOME=$TMP/xdg$N HC_TERMINAL_ID=t1 RELAY_POLL=0.2
   mkdir -p "$REPO" "$FAKE_HC/terms"
@@ -47,8 +49,8 @@ new_repo() { # a fresh repository and a fresh fake hc; this terminal is t1
 }
 
 term() { # <address> <status|none> [kind] [msg] [name]
-  jq -n --arg a "$1" --arg s "$2" --arg k "${3:-}" --arg m "${4:-}" --arg n "${5:-}" '
-    {address: $a, name: (if $n == "" then null else $n end), state: "live",
+  jq -n --arg a "$1" --arg s "$2" --arg k "${3:-}" --arg m "${4:-}" --arg n "${5:-}" --argjson p "$FAKE_HC_PID" '
+    {address: $a, name: (if $n == "" then null else $n end), state: "live", pid: $p,
      status: (if $s == "none" then null
               else {app: "test", state: $s} + (if $k == "" then {} else {kind: $k, msg: $m} end) end)}' >"$FAKE_HC/terms/$1.json"
 }
@@ -986,6 +988,125 @@ test_close_says_so_when_the_agents_are_already_gone() {
 
 test_close_needs_a_loop() {
   new_repo; out=$(relay close 2>&1); eq $? 2 exit; has "$out" "nothing to close"
+}
+
+# ---- which terminal this is ---------------------------------------------------------
+
+# Claude Code can move a conversation to the background. Its commands then
+# come from Claude Code's daemon and not from the tab's shell, and their
+# environment names the terminal the daemon was first started in: t5 here, a
+# tab of another project's space. The conversation belongs to terminal $1,
+# where the Claude Code that parked it still runs, and Claude Code's session
+# records tie the two together. With `unrecorded` there are no such records.
+PIDS=""
+setpid() { jq -c --argjson p "$2" '.pid = $p' "$FAKE_HC/terms/$1.json" >"$FAKE_HC/pid.new" && mv "$FAKE_HC/pid.new" "$FAKE_HC/terms/$1.json"; }   # <terminal> <its process>
+elsewhere() { # <the terminal this conversation belongs to> [unrecorded]
+  local c=$TMP/client$N w i=0
+  rm -f "$c"
+  sleep 60 & PIDS=$!                                     # the process of t5: no ancestor of a relay call
+  term t5 done; setpid t5 "$PIDS"
+  sh -c 'sleep 60 & echo $! >"$0"; wait' "$c" & w=$!     # the shell of the tab, and the Claude Code in it
+  while [ ! -s "$c" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  PIDS="$PIDS $w $(cat "$c")"
+  setpid "$1" "$w"
+  export HC_TERMINAL_ID=t5 CLAUDE_CONFIG_DIR=$TMP/claude$N
+  rm -rf "$CLAUDE_CONFIG_DIR"; mkdir -p "$CLAUDE_CONFIG_DIR/sessions"
+  [ "${2:-}" != unrecorded ] || return 0
+  jq -n --argjson p $$ '{pid: $p, kind: "bg", jobId: "j0b"}' >"$CLAUDE_CONFIG_DIR/sessions/$$.json"
+  jq -n --argjson p "$(cat "$c")" '{pid: $p, kind: "interactive", parkedJobId: "j0b"}' >"$CLAUDE_CONFIG_DIR/sessions/$(cat "$c").json"
+}
+back() { kill $PIDS 2>/dev/null; wait $PIDS 2>/dev/null; PIDS=""; }   # end the stand-in processes
+
+two_spaces() { # another project's space, holding t5 and a review tab of its own, then this project's with its design tab
+  jq -n 'def tab($n; $t): {id: ("tb" + $t), name: $n, root: {type: "row", id: ("tb" + $t),
+           children: [{type: "block", id: ("p" + $t), content: {terminal: $t}}]}};
+    {version: 7, value: {spaces: [
+      {id: "s1", name: "Other", tabs: [tab("Other Work"; "t5"), tab("PR Reviews"; "t8")]},
+      {id: "s2", name: "Mine", tabs: [tab("#7 Foo - Design"; "t1")]}]}}' >"$FAKE_HC/doc.json"
+  term t8 idle
+}
+space_tabs() { jq -r --arg s "$1" '[.value.spaces[] | select(.name == $s) | .tabs[].name] | join(", ")' "$FAKE_HC/doc.json"; }   # <space>: its tabs, in order
+
+test_start_puts_the_agents_of_a_background_conversation_in_its_own_space() {
+  new_repo; spec; two_spaces; elsewhere t1
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  has "$out" "started now: implementer reviewer"; has "$out" '"#7 Foo - Design" (t1)'
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+  eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
+  is grep -qE -- "--name relay-r[0-9]+-[0-9a-f]{4}-7-impl " "$FAKE_HC/run.log"      # named for this tab's issue
+  hasnt "$(cat .relay/reviewer)" t8                                               # the other project's review tab is not its reviewer
+}
+
+test_start_refuses_a_terminal_id_it_cannot_confirm() {
+  new_repo; spec; two_spaces; elsewhere t1 unrecorded
+  was=$(state); out=$(relay start --no-kick 2>&1); eq $? 2 exit; back
+  has "$out" "names terminal t5"; has "$out" "Nothing was done"
+  eq "$(state)" "$was" ".relay/ after the refusal"; isnt test -e "$FAKE_HC/run.log"; eq "$(sent)" 0 "messages sent"
+  eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
+}
+
+test_start_refuses_when_the_tab_that_parked_the_conversation_is_gone() {
+  new_repo; spec; two_spaces; elsewhere t1; back        # the records remain, the Claude Code they name has ended
+  out=$(relay start --no-kick 2>&1); eq $? 2 exit
+  has "$out" "Nothing was done"; isnt test -e "$FAKE_HC/run.log"
+}
+
+test_start_refuses_when_two_tabs_claim_the_parked_conversation() {
+  new_repo; spec; two_spaces; elsewhere t1
+  jq -n --argjson p "${PIDS%% *}" '{pid: $p, kind: "interactive", parkedJobId: "j0b"}' >"$CLAUDE_CONFIG_DIR/sessions/${PIDS%% *}.json"   # t5 says so too
+  out=$(relay start --no-kick 2>&1); eq $? 2 exit; back
+  has "$out" "Nothing was done"; isnt test -e "$FAKE_HC/run.log"
+}
+
+# The daemon outlives the tab it was started in: the terminal its environment
+# names may be one hc no longer has.
+test_start_finds_the_tab_when_the_terminal_it_is_told_is_gone() {
+  new_repo; spec; two_spaces; elsewhere t1; rm "$FAKE_HC/terms/t5.json"
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+  elsewhere t1 unrecorded; rm "$FAKE_HC/terms/t5.json"
+  out=$(relay start --no-kick 2>&1); eq $? 2 "exit without the records"; back
+  has "$out" "Nothing was done"
+}
+
+test_start_takes_a_terminal_at_its_word_when_hc_names_no_process() {
+  new_repo; spec; tabs "#7 Foo - Design=t1"
+  jq -c 'del(.pid)' "$FAKE_HC/terms/t1.json" >"$FAKE_HC/pid.new" && mv "$FAKE_HC/pid.new" "$FAKE_HC/terms/t1.json"
+  out=$(FAKE_HC_PID= relay start --no-kick 2>&1); eq $? 0 exit; has "$(tab_names)" "#7 Foo - Implement"
+}
+
+test_claim_records_the_tab_a_background_conversation_belongs_to() {
+  new_repo; loop; term t2 done; elsewhere t2
+  out=$(CLAUDE_CODE_SESSION_ID=SID-9 relay claim 2>&1); eq $? 0 exit; back
+  eq "$(cat .relay/implementer)" t2 implementer; is grep -q "claim: session SID-9 in t2" .relay/log
+}
+
+test_claim_refuses_a_terminal_id_it_cannot_confirm() {
+  new_repo; loop; elsewhere t2 unrecorded
+  was=$(state); out=$(CLAUDE_CODE_SESSION_ID=SID-9 relay claim 2>&1); eq $? 2 exit; back
+  has "$out" "Nothing was done"; eq "$(state)" "$was" ".relay/ after the refusal"
+}
+
+test_close_works_from_a_background_conversation() {
+  started_loop PASS; elsewhere t1
+  out=$(relay close 2>&1); eq $? 0 exit; back
+  eq "$(killed)" "t102 t103" "agents ended"; eq "$(tab_names)" "#7 Foo - Design, Notes" tabs
+}
+
+test_close_refuses_a_terminal_id_it_cannot_confirm() {
+  started_loop PASS; elsewhere t1 unrecorded
+  out=$(relay close 2>&1); eq $? 2 exit; back
+  has "$out" "Nothing was done"; eq "$(killed)" none "agents ended"; eq "$(tab_names)" "$ALL_TABS" tabs
+}
+
+test_doctor_says_whether_the_terminal_id_is_this_conversations() {
+  new_repo; two_spaces; export RELAY_SHELL=/bin/sh RELAY_IMPL_CMD='ls' RELAY_REVIEW_CMD='cat'
+  elsewhere t1 unrecorded
+  out=$(CLAUDE_CODE_SESSION_ID=S relay doctor 2>&1); eq $? 2 "exit, not confirmed"; back
+  has "$out" "FAIL  HC_TERMINAL_ID names terminal t5"; hasnt "$out" 'herdr app tab: "Other Work"'
+  elsewhere t1
+  out=$(CLAUDE_CODE_SESSION_ID=S relay doctor 2>&1); eq $? 0 "exit, found through the records"; back
+  has "$out" "in the background"; has "$out" 'herdr app tab: "#7 Foo - Design"'; has "$out" "relay: ready"
 }
 
 # ---- what relay changes ---------------------------------------------------------

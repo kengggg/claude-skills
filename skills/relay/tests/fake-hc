@@ -2,7 +2,10 @@
 # A stand-in for hc that answers only the calls relay makes. Its state is
 # plain files under $FAKE_HC, which the tests write and read:
 #
-#   terms/<address>.json  what `hc get <t> --json` prints for that terminal
+#   terms/<address>.json  what `hc get <t> --json` prints for that terminal. Its
+#                         `pid` is the terminal's own process, as in the real hc;
+#                         one started by `run` gets $FAKE_HC_PID, when that is set.
+#                         `hc ls` lists the live ones.
 #   doc.json              {"version": N, "value": {...}}, the app layout document
 #   sent.log              one line per send: target <TAB> tagged|typed <TAB> text
 #   unsafe.log            one line per send to a terminal that was not idle or done:
@@ -45,7 +48,10 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
   --version) echo "hc 0.0.0-fake" ;;
-  ls) exit 0 ;;
+  ls)
+    set -- "$F"/terms/*.json
+    [ -e "$1" ] || { echo '{"terminals":[]}'; exit 0; }
+    jq -cs '{terminals: [.[] | select(.state == "live") | {address, name}]}' "$@" ;;
   get)
     [ -e "$F/hold-get-${1:-}" ] && : >"$F/held-get-$1"
     while [ -e "$F/hold-get-${1:-}" ]; do sleep 0.1; done
@@ -103,8 +109,8 @@ case $cmd in
     echo "$args" >>"$F/run.log"
     a=t$(( $(ls "$F/terms" | wc -l) + 101 ))
     s=idle; [ -s "$F/run-status" ] && s=$(cat "$F/run-status")
-    jq -n --arg a "$a" --arg n "$name" --arg s "$s" \
-      '{address: $a, name: $n, state: "live", status: (if $s == "none" then null else {state: $s} end)}' >"$F/terms/$a.json" ;;
+    jq -n --arg a "$a" --arg n "$name" --arg s "$s" --argjson p "${FAKE_HC_PID:-null}" \
+      '{address: $a, name: $n, state: "live", pid: $p, status: (if $s == "none" then null else {state: $s} end)}' >"$F/terms/$a.json" ;;
   connect)
     read -r req
     case $(printf '%s' "$req" | jq -r .method) in
