@@ -16,9 +16,9 @@ other harness.
 
 | Need | Notes |
 |---|---|
-| herdr-core (`hc`) | Runs the terminals. Tested with hc 0.1.22. |
-| Claude Code | The design tab and the implement tab. Tested with 2.1.333. |
-| A reviewer CLI | Codex by default, tested with codex-cli 0.172.0. |
+| herdr-core (`hc`) | Runs the terminals. Tested with hc 0.1.22 and 0.1.23. |
+| Claude Code | The design tab and the implement tab. Tested with 2.1.333 to 2.1.348. |
+| A reviewer CLI | Codex by default, tested with codex-cli 0.172.0 to 0.177.4. |
 | `git`, `jq`, `bash` 3.2 or later | The bash and jq that macOS ships are enough. |
 | Agents that report status to hc | See [Status reports](#status-reports). |
 
@@ -252,7 +252,10 @@ Four mechanisms keep it running with nobody typing:
 
 `.relay/` is added to `.git/info/exclude`, so it never shows up in
 `git status` and nothing is added to your `.gitignore`. Outside the
-repository, relay writes one thing: new tabs in the herdr app's layout.
+repository, relay changes one thing, the herdr app's layout: it adds a tab
+for each agent it starts, renames such a tab when a later handoff reuses it,
+and removes it on `relay close`. It reads Claude Code's session records and
+never writes them.
 
 ### Commands
 
@@ -322,8 +325,8 @@ supported: the review request is never sent.
 
 - One loop per checkout, because the state is `.relay/` at the repository root.
 - Finding and creating tabs depends on the layout document of the herdr app
-  as it is in hc 0.1.22. It is not a documented interface. If it changes,
-  name the terminals in the handoff and open them with `hc attach`.
+  as it is in hc 0.1.22 and 0.1.23. It is not a documented interface. If it
+  changes, name the terminals in the handoff and open them with `hc attach`.
 - Finding the tab of a background conversation reads Claude Code's session
   records (`~/.claude/sessions`) as they are in Claude Code 2.1.347. They are
   not a documented interface. If they change, relay refuses to act from a
@@ -354,7 +357,8 @@ and fail on another, which is why the helper takes a repeat count.
 The tests run the real script against a stand-in `hc` (`tests/fake-hc`) in
 throwaway repositories. They never reach a real herdr core, your settings or
 your projects. They cover the gate, the round logic, the review timeout, the
-design tab's wait, tab matching, starting agents, settings, `relay doctor`, and that relay writes
+design tab's wait, tab matching, starting agents, closing them, which
+terminal a command runs in, settings, `relay doctor`, and that relay writes
 nowhere else than it says. Every test also checks that relay typed only into
 terminals that were idle or done. What they cannot cover is the behaviour
 of the real CLIs, so after a change to how agents are started or messaged,
