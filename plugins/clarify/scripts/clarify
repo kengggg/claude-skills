@@ -57,11 +57,11 @@ def harmless: "(?:[0-9]?>{1,2}\\s*/dev/null|[0-9]?>&[0-9])";
 def cmd_end: "(?=$|[;&|\\n)])";
 def all_temp: "(?:\\s*(?:-[^\\s;&|]*|" + harmless + "))*\\s*" + tpath + "(?:\\s*(?:-[^\\s;&|]*|" + tpath + "|" + harmless + "))*\\s*" + cmd_end;
 def last_temp: "(?:" + seg + "\\s)?" + tpath + "\\s*(?:" + harmless + "\\s*)*" + cmd_end;
-def cs: "(?:^\\s*|[;&|(){}]\\s*|\\n\\s*|\\b(?:sudo|env|time|nohup|xargs|exec|then|do|else|eval|command|builtin)\\s+(?:-\\S+\\s+)*|-c\\s+[\"']\\s*)(?:\\w+=\\S*\\s+)*(?:[^\\s;&|\"']*/)?";
+def cs: "(?:^\\s*|[;&|(){}`]\\s*|\\n\\s*|\\b(?:sudo|env|time|nohup|xargs|exec|then|do|else|eval|command|builtin)\\s+(?:-\\S+\\s+)*|-c\\s+[\"']\\s*)(?:\\w+=\\S*\\s+)*(?:[^\\s;&|\"']*/)?";
 def git: cs + "git\\s+(?:-C\\s+\\S+\\s+|-c\\s+\\S+\\s+|--no-pager\\s+)*";
-# An allow-list, because a deny-list cannot follow bash from line to line: one heredoc body is left unjudged, and only when the
-# command's first line is `cat <<WORD` or `git|gh ... "$(cat <<WORD` with nothing quoted, piped or expanded on it. Every other body is judged.
-def strip_heredocs: sub("^(?<pre>[ \\t]*cat[ \\t]+|[ \\t]*(?:git|gh)[ \\t][^\\n\\\"'`\\\\<(#$;&|]*\\\"\\$\\(cat[ \\t]+)<<(?<q>['\\\"]?)(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?<rest>[^\\n\\\"'`|\\\\$<(#]*)\\n(?:(?!\\k<w>)[^\\n]*\\n)*?\\k<w>(?=\\n|$)"; "\(.pre) \(.rest)");
+# An allow-list, because a deny-list cannot follow bash from line to line: one heredoc body is left unjudged, only with a quoted
+# word, and only when the first line is `cat <<'W'` or `git commit|gh pr|issue|release ... "$(cat <<'W'` (no `)` in that body).
+def strip_heredocs: sub("^(?<pre>[ \\t]*cat[ \\t]+)<<(?<q>['\\\"])(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?<rest>[^\\n\\\"'`|\\\\$<(#]*)\\n(?:(?!\\k<w>)[^\\n]*\\n)*?\\k<w>(?=\\n|$)"; "\(.pre) \(.rest)") | sub("^(?<pre>[ \\t]*(?:git[ \\t]+commit|gh[ \\t]+(?:pr|issue|release)[ \\t]+(?:create|edit|comment))[ \\t][^\\n\\\"'`\\\\<(#$;&|]*\\\"\\$\\(cat[ \\t]+)<<(?<q>['\\\"])(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?<rest>[ \\t]*)\\n(?:(?!\\k<w>)[^\\n)]*\\n)*?\\k<w>(?=\\n|$)"; "\(.pre) \(.rest)");
 def strip_quotes: gsub("'[^']*'"; "''") | gsub("\"(?:[^\"\\\\]|\\\\.)*\""; "\"\"");
 def high_table: [
   {cat:"history", re:(git + "push\\b" + seg + "\\s(?:--force(?:-with-lease)?\\b|-f\\b|\\+\\S)")},

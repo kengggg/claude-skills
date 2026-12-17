@@ -94,7 +94,8 @@ high	delete	shell	sudo rm -rf build
 change	-	shell	  git commit -m "wip"
 change	-	shell	cat > notes.txt <<EOF\nhello\nEOF
 change	-	shell	echo x >notes.txt
-none	-	shell	cat <<EOF\ngit push origin main\nrm -rf build\nEOF
+high	delete,push	shell	cat <<EOF\ngit push origin main\nrm -rf build\nEOF
+none	-	shell	cat <<'EOF'\ngit push origin main\nrm -rf build\nEOF
 none	-	shell	echo "git push is disabled here"
 none	-	shell	git log --grep="rm -rf" --oneline
 change	-	file	/work/src/a.js
@@ -207,3 +208,14 @@ high	push	shell	echo 'a <<E b'\ngit push\nE
 high	push	shell	cat <<'E'-\nx\nE-\ngit push\nE
 high	push	shell	cat <<E\nx\nE\ncat <<F\ny\nF\ngit push
 none	-	shell	cat <<'EOF' > /tmp/notes.txt\ngit push is step 3\nrm -rf build is step 4\nEOF
+# an unquoted word lets the body expand; a message body with `)`; git -c
+high	push	shell	cat <<E\n$(git push)\nE
+high	push	shell	cat <<E > /tmp/x\n`git push`\nE
+high	push	shell	git commit -m "$(cat <<E\n$(git push)\nE\n)"
+high	push	shell	gh pr view "$(cat <<'E' >/dev/null)\n$(git push)\nE\n"
+high	push	shell	git status "$(cat <<'E' & )\n$(git push)\nE\n"
+high	push	shell	git commit -m "$(cat <<'E'\nfix x)\n$(git push)\nE\n)"
+high	push	shell	git -c alias.x=!sh x -c "$(cat <<'E'\ngit push\nE\n)"
+none	-	shell	cat <<"E"\n$(git push)\nE
+high	push	shell	echo `git push`
+none	-	shell	echo "use `git status` first"

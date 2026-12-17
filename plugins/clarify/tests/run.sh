@@ -574,7 +574,7 @@ test_gate_fixture_table() {
     got=$(jq -cn --arg k "$kind" --arg v "$val" '{kind: $k, command: $v, path: $v, name: $v, cwd: "/work", root: "/work"}' | clarify toolclass --tmpdir /var/folders/zz/T/ --home /home/u)
     eq "$(jq -r '.class + " " + (if (.categories | length) > 0 then (.categories | join(",")) else "-" end)' <<<"$got")" "$want $cats" "class of [$kind: $val]"
   done <"$HERE/fixtures/tools.tsv"
-  is test "$n" -ge 200
+  is test "$n" -ge 210
 }
 test_gate_passes_everything_without_a_cycle() {
   new_session; eq "$(sh_ "git push origin main")" pass; eq "$(edit "$WORK/a.txt")" pass; isnt test -e "$CLARIFY_HOME/sessions/$SID"
@@ -604,6 +604,9 @@ test_gate_dressed_up_changes_are_refused() {   # Review Focus 4
   eq "$(sh_ "echo x <<'EO'F"$'\n'"EOF"$'\n'"git push"$'\n'"EO")" deny "a delimiter quoted in part"
   eq "$(sh_ "bash <<'E'"$'\n'"git push"$'\n'"E")" deny "a heredoc that bash runs"
   eq "$(sh_ "cat <<E |"$'\n'"git push"$'\n'"E"$'\n'"bash")" deny "a heredoc piped into bash"
+  eq "$(sh_ "cat <<E"$'\n'"\$(git push)"$'\n'"E")" deny "an unquoted heredoc word lets the body expand"
+  eq "$(sh_ "git commit -m \"\$(cat <<'E'"$'\n'"fix x)"$'\n'"\$(git push)"$'\n'"E"$'\n'")\"")" deny "a message heredoc whose body closes the substitution"
+  has "$(tail -n 1 "$CLARIFY_HOME/sessions/$SID/trace.tsv" | cut -f6)" "push" "the deny names push"
 }
 test_gate_always_allows_the_clarify_script() {
   new_session; self="bash \"$PLUGIN/scripts/clarify\""
