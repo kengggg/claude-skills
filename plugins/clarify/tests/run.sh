@@ -38,6 +38,13 @@ st() { jq -r "$1" "$CLARIFY_HOME/sessions/$SID/state.json"; }                 # 
 led() { jq -r "$1" "$CLARIFY_HOME/sessions/$SID/cycle-$(st .cycle).json"; }   # <jq filter> on the current ledger
 c() { local cmd=$1; shift; clarify "$cmd" --session "$SID" "$@"; }            # <command> [args], payload on stdin
 
+# Canned payloads (synthetic).
+Q2='{"questions":[
+ {"text":"Which pages should the footer change cover?","found":"the footer is defined once in the shared layout and overridden on 2 pages","why":"decides whether the two overrides are touched","options":[{"key":"a","text":"every page, overrides included","recommended":true},{"key":"b","text":"only pages that use the shared layout"}]},
+ {"text":"What should happen to the old footer links?","why":"three of them point at pages that no longer exist","combinable":true,"options":[{"key":"a","text":"remove the dead ones","recommended":true},{"key":"b","text":"keep all and redirect the dead ones"},{"key":"c","text":"list them for me first"}]}]}'
+QOPEN='{"questions":[{"text":"What should the empty state say?","why":"every new user sees it","open":true}]}'
+asked() { new_session; say "Update the footer. ask me questions to clarify" >/dev/null; c ask <<<"$Q2" >/dev/null; }          # state ASKED
+
 # ---- assertions ---------------------------------------------------------------
 
 CHECKS=0; FAILS=0; NAME=""
@@ -181,6 +188,73 @@ test_start_protocol_command_and_sections() {
   new_session; has "$(c protocol)" "# clarify (cycle"; hasnt "$(c protocol)" "{{CMD}}"
   for s in core gate interview teach advance_go more reply armed waiting reask released notice; do is test -n "$(c protocol --section "$s")"; done
   out=$(c protocol --section nope 2>&1); eq $? 2 exit
+}
+
+# ---- ask: a round of questions ---------------------------------------------------
+
+test_ask_prints_the_block_and_moves_to_asked() {
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  out=$(c ask <<<"$Q2"); eq $? 0 exit
+  eq "$out" "$(cat <<'EOF'
+Questions (clarify 1, round 1)
+
+1. Which pages should the footer change cover?
+   Found: the footer is defined once in the shared layout and overridden on 2 pages
+   Why it matters: decides whether the two overrides are touched
+   (a) every page, overrides included  [recommended]
+   (b) only pages that use the shared layout
+2. What should happen to the old footer links? (options can be combined)
+   Why it matters: three of them point at pages that no longer exist
+   (a) remove the dead ones  [recommended]
+   (b) keep all and redirect the dead ones
+   (c) list them for me first
+
+Reply like: 1. a   2. a+c   3. your own words. Ask back anything that is unclear.
+EOF
+)" block
+  eq "$(st '.state + " " + (.round|tostring) + " " + (.asked_turn|tostring)')" "ASKED 1 1"
+  eq "$(led '[.questions[] | (.n|tostring) + .status + (.shown|tostring)] | join(" ")')" "1open1 2open1"
+  eq "$(c show)" "$out" "show prints the stored block"
+}
+test_ask_open_question_and_no_recommendation() {
+  new_session; say "ask me questions to clarify" >/dev/null
+  out=$(c ask <<'EOF'
+{"questions":[{"text":"What should the empty state say?","why":"every new user sees it","open":true},
+ {"text":"Tabs or spaces?","why":"sets the formatter","options":[{"key":"a","text":"tabs"},{"key":"b","text":"spaces"}],"no_recommendation":"the project has no existing style"}]}
+EOF
+)
+  has "$out" "   (answer in your own words)"; has "$out" "   No recommendation: the project has no existing style"; hasnt "$out" "[recommended]"
+}
+test_ask_refuses_a_bad_round() {
+  new_session; say "ask me questions to clarify" >/dev/null
+  bad() { out=$(c ask <<<"$1" 2>&1); eq $? 1 "exit for: $2"; has "$out" "$2"; eq "$(st .state)" ARMED; }
+  bad '{"questions":[]}' "1 to 7 questions"
+  bad "$(jq -c '.questions = [range(8) | {text: "Q\(.)?", why: "w", open: true}]' <<<'{}')" "1 to 7 questions"
+  bad '{"questions":[{"text":"No mark","why":"w","open":true}]}' 'question 1: text must end with "?"'
+  bad '{"questions":[{"text":"Q?","open":true}]}' "question 1: why is missing"
+  bad '{"questions":[{"text":"Q?","why":"w","options":[{"key":"a","text":"x","recommended":true}]}]}' "question 1: give 2 to 4 options, or open"
+  bad '{"questions":[{"text":"Q?","why":"w","options":[{"key":"a","text":"x"},{"key":"c","text":"y"}],"no_recommendation":"r"}]}' "question 1: option keys must be a, b, c, d in order"
+  bad '{"questions":[{"text":"Q?","why":"w","options":[{"key":"a","text":"x"},{"key":"b","text":"y"}]}]}' "question 1: mark one option recommended, or give no_recommendation"
+  bad '{"questions":[{"text":"Q?","why":"w","options":[{"key":"a","text":"x","recommended":true},{"key":"b","text":"y","recommended":true}]}]}' "question 1: mark one option recommended"
+  bad 'not json' "not valid JSON"
+}
+test_ask_interview_takes_exactly_one_with_teaching() {
+  new_session; say "interview me" >/dev/null
+  out=$(c ask <<<"$Q2" 2>&1); eq $? 1 exit; has "$out" "exactly 1 question"
+  out=$(c ask <<<"$QOPEN" 2>&1); eq $? 1 exit; has "$out" "question 1: explain and example are needed"
+  out=$(c ask <<<'{"questions":[{"text":"Who reads the list?","why":"sets the layout","open":true,"explain":"Who the page is for.","example":"A club of ten people."}]}'); eq $? 0 exit
+  has "$out" "   In plain words: Who the page is for."; has "$out" "   Example: A club of ten people."
+  has "$out" 'Reply with a letter or your own words, or say "not sure yet". Ask back anything that is unclear.'
+}
+test_ask_again_in_the_same_turn_replaces_the_round() {   # Review Focus 2
+  asked; c ask <<<"$QOPEN" >/dev/null
+  eq "$(led '[.questions[].text] | join("|")')" "What should the empty state say?"
+  eq "$(st '.state + " " + (.round|tostring)')" "ASKED 1"; has "$(c show)" "1. What should the empty state say?"
+}
+test_ask_and_show_in_the_wrong_state() {
+  new_session; out=$(c ask <<<"$Q2" 2>&1); eq $? 1 exit
+  has "$out" "clarify: 'ask' is not valid now (state IDLE). Next: nothing: no clarify cycle is active"
+  out=$(c show 2>&1); eq $? 1 exit
 }
 
 # ---- run ----------------------------------------------------------------------

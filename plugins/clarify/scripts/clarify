@@ -81,6 +81,84 @@ MSG_DAMAGED="clarify: the state of this session cannot be read. Run: clarify doc
 # The failure notice: how many failures, the newest as "<where>: <message>", this script's path.
 MSG_NOTICE='clarify: the gate was unavailable %s time(s) since your last message (last: %s). Run: bash "%s" doctor'
 
+IFS= read -r -d '' T_ASK <<'JQ' || true
+# A round of questions: checks the payload (the input) and makes the ledger's new questions list.
+# $l: the ledger (slurped). $round: the round being asked. $replace: true when the questions first
+# asked in this round are replaced. $mode: gate or interview. $teach: the teach flag.
+# Prints the new list, or the refusal (one line, "clarify: ...") on stderr with status 1.
+def nonempty: type == "string" and test("\\S");
+def text_or_null: if nonempty then . else null end;
+def qerr($n; $need):
+  "question \($n): " as $p
+  | def teach: if $need and ((.explain | nonempty | not) or (.example | nonempty | not)) then $p + "explain and example are needed" else null end;
+    if type != "object" then $p + "must be an object"
+    elif (.text | nonempty | not) or (.text | test("\\?$") | not) then $p + "text must end with \"?\""
+    elif (.why | nonempty | not) then $p + "why is missing"
+    elif .open == true then teach
+    elif ((.options | type) != "array") or (.options | length) < 2 or (.options | length) > 4 then $p + "give 2 to 4 options, or open"
+    elif ([.options[] | if type == "object" then .key else null end]) != (["a", "b", "c", "d"][:(.options | length)]) then $p + "option keys must be a, b, c, d in order"
+    elif ([.options[] | .text | nonempty | not] | any) then $p + "every option needs text"
+    elif ([.options[] | select(.recommended == true)] | length) > 1 then $p + "mark one option recommended, not several"
+    elif ([.options[] | select(.recommended == true)] | length) == 0 and (.no_recommendation | nonempty | not) then $p + "mark one option recommended, or give no_recommendation"
+    else teach end;
+. as $in
+| $l[0].questions as $old
+| (if $replace then [$old[] | select(.round != $round)] else $old end) as $kept
+| ([$kept[] | select(.last_round == $round)] | length) as $again
+| $in.questions as $new
+| ([$kept[].n] | max // 0) as $base
+| ($mode == "interview" or $teach) as $need
+| (if $mode == "interview" then
+     (if ($new | length) + $again != 1 then "an Interview round takes exactly 1 question" else null end)
+   elif ($new | length) > 7 or (($new | length) + $again < 1) or (($new | length) == 0 and $again == 0) then
+     "a Gate round takes 1 to 7 questions (not counting those shown again)"
+   else null end) as $count
+| ([range(0; $new | length) as $i | $new[$i] | qerr($base + $i + 1; $need)] | map(select(. != null)) | .[0]) as $bad
+| ($count // $bad) as $err
+| if $err != null then ("clarify: " + $err + "\n" | halt_error(1))
+  else $kept + [range(0; $new | length) as $i | $new[$i] | {
+      n: ($base + $i + 1), round: $round, last_round: $round, shown: 1, status: "open",
+      text: .text, why: .why, found: (.found | text_or_null), explain: (.explain | text_or_null), example: (.example | text_or_null),
+      open: (.open == true), combinable: (.combinable == true),
+      options: (if .open == true then null else [.options[] | {key: .key, text: .text, recommended: (.recommended == true)}] end),
+      no_recommendation: (.no_recommendation | text_or_null), said: null, reading: null}]
+  end
+JQ
+
+IFS= read -r -d '' T_QBLOCK <<'JQ' || true
+# The question block of round $round. input: the ledger. $mode: gate or interview.
+def field($label; $v): if $v == null or $v == "" then empty else "   \($label): \($v)" end;
+def one($round):
+  "\(.n). \(.text)\(if .combinable then " (options can be combined)" else "" end)\(if .round < $round then " (asked before)" else "" end)",
+  field("Found"; .found),
+  field("In plain words"; .explain),
+  field("Example"; .example),
+  field("Why it matters"; .why),
+  ((.options // [])[] | "   (\(.key)) \(.text)\(if .recommended then "  [recommended]" else "" end)"),
+  field("No recommendation"; .no_recommendation),
+  (if .open then "   (answer in your own words)" else empty end);
+[.questions[] | select(.last_round == $round)] as $qs
+| (($qs | map(select(.round < $round)) | sort_by(.n)) + ($qs | map(select(.round >= $round)) | sort_by(.n))) as $ordered
+| ["Questions (clarify \(.cycle), round \($round))", ""]
+  + [$ordered[] | one($round)]
+  + ["", (if $mode == "interview"
+          then "Reply with a letter or your own words, or say \"not sure yet\". Ask back anything that is unclear."
+          else "Reply like: 1. a   2. a+c   3. your own words. Ask back anything that is unclear." end)]
+| join("\n")
+JQ
+
+# What to do next, for a state: the hint of a refusal for a command that is not valid there.
+state_hint() {   # <state>
+  case $1 in
+    ARMED) echo "ask, or none then playback" ;;
+    ASKED) echo "output the question block (clarify show) and end the turn" ;;
+    ANSWERING) echo "answer, then ask or playback" ;;
+    WAITING) echo "go with the owner's words, playback again, ask, or drop" ;;
+    OPEN) echo "carry out the plan; playback again to change it" ;;
+    *) echo "nothing: no clarify cycle is active" ;;
+  esac
+}
+
 # ==== store
 
 # A session id is 1 to 128 of A-Z a-z 0-9 . _ - and not "." or "..". The set is
@@ -337,6 +415,60 @@ m_release() {   # <state> <classification> <prompt file>
 # The sections the current cycle's trigger injects.
 m_protocol_names() { st_get "$J_NAMES names"; }
 
+# Refuses a command that is not valid in a state: one line on stderr, status 1.
+m_refuse() {   # <command> <state>
+  echo "clarify: '$1' is not valid now (state $2). Next: $(state_hint "$2")" >&2
+  return 1
+}
+
+# Stores stdin as the cycle's block, of the kind given.
+set_block() {   # <kind>
+  led_put --arg b "$(cat)" --arg k "$1" '.block = $b | .block_kind = $k'
+}
+
+# A round of questions, as JSON on stdin: validates it, stores it, prints the
+# question block and moves the state to ASKED.
+m_ask() {
+  local pf
+  [ -e "$S/state.json" ] || { m_refuse ask IDLE; return; }
+  scratch || return 2
+  pf=$SCRATCH/ask
+  cat >"$pf" || return 2
+  locked m_ask_locked "$pf"
+}
+
+m_ask_locked() {   # <payload file>
+  local pf=$1 line from round asked mode teach replace=false block
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.round | tostring), (.asked_turn | tostring), .mode, (.flags.teach | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN round asked mode teach <<<"$line"
+  case $CYCLE$TURN$round in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $from in
+    ARMED) round=$((round + 1)) ;;
+    ASKED)
+      [ "$asked" = "$TURN" ] || { m_refuse ask "$from"; return; }
+      replace=true ;;   # the same turn: the questions first asked in this round are replaced
+    IDLE | ANSWERING | WAITING | OPEN) m_refuse ask "$from"; return ;;   # the last three: Tasks 5 and 6
+    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+  esac
+  jq -e '.questions | type == "array"' "$pf" >/dev/null 2>&1 ||
+    { echo 'clarify: the input is not valid JSON with a "questions" array' >&2; return 1; }
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  # Everything is made before anything is saved: a refusal changes nothing.
+  jq --slurpfile l "$LED" --argjson round "$round" --argjson replace "$replace" --arg mode "$mode" --argjson teach "$teach" \
+    "$T_ASK" "$pf" >"$SCRATCH/questions.json"
+  case $? in 0) ;; 1) return 1 ;; *) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  jq --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0]' "$LED" >"$SCRATCH/ledger.json" || return 2
+  block=$(r_questions "$round" "$SCRATCH/ledger.json") || return
+  stamp
+  led_put --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0]' || return
+  printf '%s\n' "$block" | set_block questions || return
+  st_put --argjson r "$round" --arg now "$NOW" \
+    '.state = "ASKED" | .round = $r | .asked_turn = .turn | .more_pending = false | .updated = $now' || return
+  trace ask "$from" ASKED "round $round"
+  printf '%s\n' "$block"
+}
+
 # ==== render
 
 # The three status lines, from the state and the current ledger.
@@ -349,6 +481,14 @@ r_status() {
     "state: \(.state)   cycle: \(.cycle)   mode: \(.mode)   flags: \([.flags | to_entries[] | select(.value) | .key] | names)",
     "questions: \(count("open")) open, \(count("answered")) answered, \(count("assumed")) assumed, \(count("parked")) parked",
     "unlocked: \(.unlocked | names)"'
+}
+
+# The question block of a round, from the current ledger or from the ledger file given.
+r_questions() {   # <round> [ledger file]
+  local f=${2:-} mode
+  [ -n "$f" ] || { led_file || return; f=$LED; }
+  mode=$(st_get .mode) || return
+  j_get "$f" -r --argjson round "$1" --arg mode "$mode" "$T_QBLOCK"
 }
 
 # The failure notice for the owner, from fail_unseen.
@@ -451,7 +591,7 @@ hook_run() {   # <prompt|tool|stop>
 
 usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
-  echo "commands: status, protocol [--section <name>], classify, hook <prompt|tool|stop>" >&2
+  echo "commands: ask, show, status, protocol [--section <name>], classify, hook <prompt|tool|stop>" >&2
 }
 
 # The named sections of protocol.md, filled in and joined by blank lines, cut to
@@ -489,6 +629,15 @@ cmd_protocol() {   # [section name]
   if [ -n "${1:-}" ]; then section "$1"; else sections 0 $names; fi
 }
 
+# The stored block of the current cycle.
+cmd_show() {
+  local block
+  [ -e "$S/state.json" ] || { echo "clarify: no clarify cycle in this session" >&2; return 1; }
+  block=$(led_get '.block // empty') || return
+  [ -n "$block" ] || { echo "clarify: no block is stored in this cycle" >&2; return 1; }
+  printf '%s\n' "$block"
+}
+
 main() {
   local cmd=${1:-} sid= sect=
   if [ -z "$cmd" ]; then usage; return 2; fi
@@ -496,7 +645,7 @@ main() {
   case $cmd in
     hook) hook_run "${1:-}"; return ;;
     classify) classify_prompt; return ;;
-    status | protocol) ;;
+    ask | show | status | protocol) ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
       usage
@@ -511,6 +660,8 @@ main() {
   done
   cmd_session "$sid" || return 2
   case $cmd in
+    ask) m_ask ;;
+    show) cmd_show ;;
     status) cmd_status ;;
     protocol) cmd_protocol "$sect" ;;
   esac
