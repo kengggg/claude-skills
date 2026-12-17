@@ -44,9 +44,15 @@ Q2='{"questions":[
  {"text":"What should happen to the old footer links?","why":"three of them point at pages that no longer exist","combinable":true,"options":[{"key":"a","text":"remove the dead ones","recommended":true},{"key":"b","text":"keep all and redirect the dead ones"},{"key":"c","text":"list them for me first"}]}]}'
 QOPEN='{"questions":[{"text":"What should the empty state say?","why":"every new user sees it","open":true}]}'
 A2='{"answers":[{"q":1,"said":"a","reading":"every page, overrides included"},{"q":2,"said":"a+c","reading":"remove the dead ones and list them"}]}'
+P3='{"understood":["The footer changes on every page, including the two pages with their own footer."],
+ "assumptions":["The copyright year stays generated at build time."],
+ "steps":[{"text":"Edit the shared layout and the two overrides","risk":"low"},{"text":"Run the build and the link checker","risk":"low"},
+          {"text":"Push the branch and open a pull request","risk":"high","reason":"publishes outside this machine","categories":["push","send"]}]}'
+PLOW='{"understood":["Rename one file."],"assumptions":[],"steps":[{"text":"Rename the file","risk":"low"}]}'
 asked() { new_session; say "Update the footer. ask me questions to clarify" >/dev/null; c ask <<<"$Q2" >/dev/null; }          # state ASKED
 replied() { asked; say "1. a  2. a+c" >/dev/null; }                                                                          # state ANSWERING, nothing recorded yet
 answered() { replied; c answer <<<"$A2" >/dev/null; }                                                                        # state ANSWERING, all answered
+waiting() { answered; c playback <<<"$P3" >/dev/null; }                                                                       # state WAITING
 
 # ---- assertions ---------------------------------------------------------------
 
@@ -148,6 +154,7 @@ test_start_release_ends_the_cycle() {
   text=$(say "skip the questions and just do it" | ctx); has "$text" "released the gate"
   eq "$(st .state)" IDLE; eq "$(led '.ended.how')" released
   out=$(say "clarify off"); eq "$out" "" "release with no cycle"
+  waiting; say "go" >/dev/null; c go --quote go >/dev/null; say "clarify off" >/dev/null; has "$(c status)" "unlocked: none"   # a release from OPEN with something unlocked
 }
 test_start_fails_open_on_bad_input() {   # Review Focus 3
   new_session
@@ -389,6 +396,161 @@ test_answer_and_none_in_the_wrong_state() {
   asked; out=$(c answer <<<"$A2" 2>&1); eq $? 1 exit
   has "$out" "clarify: 'answer' is not valid now (state ASKED). Next: output the question block (clarify show) and end the turn"
   out=$(c none --reason x 2>&1); eq $? 1 exit; has "$out" "(state ASKED)"
+}
+
+# ---- playback, go and drop ----------------------------------------------------------
+
+test_playback_mixed_plan_waits_before_the_high_step() {
+  answered; out=$(c playback <<<"$P3"); eq $? 0 exit
+  eq "$out" "$(cat <<'EOF'
+What I understood (clarify 1)
+- The footer changes on every page, including the two pages with their own footer.
+
+Decisions
+1. every page, overrides included (you said "a")
+2. remove the dead ones and list them (you said "a+c")
+
+Assumptions (not asked; say if wrong)
+- The copyright year stays generated at build time.
+
+Plan
+1. Edit the shared layout and the two overrides    low
+2. Run the build and the link checker    low
+3. Push the branch and open a pull request    HIGH: publishes outside this machine
+
+Next: I will do the steps before step 3 now. High-risk steps waiting for your go: 3.
+Reply "go" to approve them, or tell me what to change.
+EOF
+)" block
+  eq "$(st '.state + " " + (.playback_turn|tostring) + " " + (.unlocked|join(","))')" "WAITING 2 "
+}
+test_playback_low_plan_opens_and_lists_none_and_assumed() {
+  new_session; say "Rename notes.txt to NOTES.txt. ask me questions to clarify" >/dev/null
+  out=$(c playback <<<"$PLOW" 2>&1); eq $? 1 exit; has "$out" "(state ARMED). Next: ask, or none then playback"
+  c none --reason "the request names both file names" >/dev/null; out=$(c playback <<<"$PLOW"); eq $? 0 exit
+  has "$out" "- none: no questions were needed (the request names both file names)"; has "$out" "$(printf 'Assumptions (not asked; say if wrong)\n- none')"
+  has "$out" "Next: no step is high risk. I will carry out the plan now."; hasnt "$out" "Undecided"; eq "$(st .state)" OPEN
+  asked; say "1. b" >/dev/null; c answer <<<'{"answers":[{"q":1,"said":"b","reading":"shared layout only"}]}' >/dev/null
+  out=$(c playback <<<"$PLOW"); has "$out" "- Question 2 unanswered, took the recommended option: (a) remove the dead ones"
+}
+test_playback_named_advance_go_opens_only_the_named_category() {
+  new_session; say "Update the footer and push the branch. ask me questions to clarify or proceed if none, you may push the branch without waiting" >/dev/null
+  c none --reason "nothing is open" >/dev/null
+  named=$(jq -c '.steps[2] |= (.categories = ["push"] | .named_quote = "you may push the branch")' <<<"$P3")
+  out=$(c playback <<<"$named"); eq $? 0 exit
+  has "$out" '3. Push the branch and open a pull request    HIGH: publishes outside this machine (you named it: "you may push the branch")'
+  has "$out" "Next: every high-risk step was named in your advance go. I will carry out the plan now."
+  eq "$(st '.state + " " + (.unlocked|join(","))')" "OPEN push"; eq "$(led '.playbacks[-1].steps[2].confirmed')" named
+  out=$(c playback <<<"$(jq -c '.steps[2].named_quote = "you may deploy it"' <<<"$named")" 2>&1); eq $? 1 exit; has "$out" "step 3: those words are not in an owner message that gave an advance go"
+  new_session; say "Update the footer and push the branch. ask me questions to clarify" >/dev/null; c none --reason "nothing is open" >/dev/null
+  out=$(c playback <<<"$(jq -c '.steps[2].named_quote = "push the branch"' <<<"$P3")" 2>&1); eq $? 1 exit; has "$out" "gave an advance go"   # no advance go in this cycle
+}
+test_playback_settles_what_is_still_open() {
+  new_session; say "ask me questions to clarify" >/dev/null
+  c ask <<<'{"questions":[{"text":"First?","why":"w","open":true},{"text":"Second?","why":"w","open":true}]}' >/dev/null
+  say "1. red" >/dev/null; c answer <<<'{"answers":[{"q":1,"said":"red","reading":"red"}]}' >/dev/null
+  out=$(c playback <<<"$PLOW" 2>&1); eq $? 1 exit; has "$out" "question 2 has no answer and no recommendation. Next: show it once more (clarify ask)"
+  c ask <<<'{"questions":[]}' >/dev/null; say "nothing more to add" >/dev/null
+  out=$(c playback <<<"$PLOW"); eq $? 0 exit; has "$out" "$(printf 'Undecided\n- 2. Second?')"; eq "$(led '.questions[1].status')" parked
+  answered; say "ask me more" >/dev/null
+  out=$(c playback <<<"$PLOW" 2>&1); eq $? 1 exit; has "$out" "the owner asked for more questions"; eq "$(st .state)" ANSWERING
+  new_session; say "interview me" >/dev/null
+  c ask <<<'{"questions":[{"text":"Who reads it?","why":"w","open":true,"explain":"e","example":"x"}]}' >/dev/null
+  say "not sure yet" >/dev/null; c answer <<<'{"answers":[{"q":1,"said":"not sure yet","park":true}]}' >/dev/null
+  out=$(c playback <<<"$PLOW" 2>&1); eq $? 1 exit; has "$out" "question 1 has no answer"   # a parked question is offered once more before an interview ends
+}
+test_playback_refuses_bad_steps() {
+  answered; bad() { out=$(c playback <<<"$1" 2>&1); eq $? 1 "exit for: $2"; has "$out" "$2"; eq "$(st .state)" ANSWERING; }
+  bad '{"understood":[],"steps":[{"text":"x","risk":"low"}]}' "understood is empty"
+  bad '{"understood":["u"],"steps":[]}' "no steps"
+  bad '{"understood":["u"],"steps":[{"text":"x","risk":"maybe"}]}' 'step 1: risk must be "low" or "high"'
+  bad '{"understood":["u"],"steps":[{"text":"x","risk":"high","reason":"r"}]}' "step 1: a high-risk step needs a reason and at least one category"
+  bad '{"understood":["u"],"steps":[{"text":"x","risk":"low","categories":["push"]}]}' "step 1: a low-risk step cannot have categories"
+  bad '{"understood":["u"],"steps":[{"text":"x","risk":"high","reason":"r","categories":["publish"]}]}' 'step 1: unknown category "publish"'
+}
+test_go_needs_the_owners_words_after_the_playback() {
+  waiting; out=$(c go --quote "1. a" 2>&1); eq $? 1 exit; has "$out" "the owner has not replied since the playback"
+  say "ok, go ahead and push it" >/dev/null; eq "$(st .state)" WAITING
+  out=$(c go --quote "go ahead and publish" 2>&1); eq $? 1 exit; has "$out" 'It starts: "ok, go ahead and push it"'
+  out=$(c go <<<"go ahead and push it"); eq $? 0 exit
+  eq "$out" 'Go recorded (you said "go ahead and push it"). Confirmed steps: 3. Unlocked: push, send.'
+  eq "$(st '.state + " " + (.unlocked|join(","))')" "OPEN push,send"; eq "$(led '.playbacks[-1].steps[2].confirmed')" go
+  out=$(c go --quote "go" 2>&1); eq $? 1 exit; has "$out" "(state OPEN)"
+}
+test_go_with_awkward_owner_words() {   # Review Focus 1
+  waiting; say 'ได้เลย `push` it "now" $(really)' >/dev/null
+  c go <<<'ได้เลย `push` it "now" $(really)' >/dev/null; eq $? 0 exit; eq "$(st .state)" OPEN
+}
+test_playback_again_clears_an_earlier_go() {
+  waiting; say "go" >/dev/null; c go --quote go >/dev/null; eq "$(st '.unlocked|join(",")')" "push,send"
+  c playback <<<"$P3" >/dev/null; eq "$(st '.state + " " + (.unlocked|join(","))')" "WAITING "
+  out=$(c go --quote go 2>&1); eq $? 1 exit; has "$out" "the owner has not replied since the playback"
+  c ask <<<"$QOPEN" >/dev/null; eq "$(st '.state + " " + (.unlocked|join(","))')" "ASKED "
+  out=$(c answer <<<"$A2" 2>&1); eq $? 1 exit
+}
+test_drop_only_after_an_owner_reply() {
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  out=$(c drop --quote "Update the footer" 2>&1); eq $? 1 exit; has "$out" "(state ARMED)"
+  asked; say "forget that, show me the build log instead" >/dev/null
+  out=$(c drop <<<"forget that"); eq $? 0 exit; has "$out" 'Dropped (you said "forget that"). The clarify cycle is over.'
+  eq "$(st .state)" IDLE; eq "$(led '.ended.how')" dropped
+  waiting; out=$(c drop --quote "1. a" 2>&1); eq $? 1 exit; has "$out" "the owner has not replied since the playback"
+  asked; say "different topic: tidy the README. ask me questions to clarify" >/dev/null
+  out=$(c drop --quote "different topic"); has "$out" "A new clarify cycle started"; eq "$(st '.state + " " + (.cycle|tostring)')" "ARMED 2"
+}
+test_drop_into_a_new_cycle_keeps_the_root() {   # the new cycle starts from the prompt dropped from
+  asked; p='different topic: interview me about the README'; mkdir -p "$WORK/sub"
+  WORK=$WORK/sub say "$p" >/dev/null   # sent from another directory
+  out=$(c drop --quote "different topic"); eq $? 0 exit
+  eq "$out" "Dropped (you said \"different topic\"). A new clarify cycle started from the owner's latest message: ask, or none then playback."
+  eq "$(st '[.state, .cycle, .mode, .turn, .root] | map(tostring) | join(" ")')" "ARMED 2 interview 1 $WORK"
+  eq "$(led '[.prompts[] | .kind + "|" + .text] | join(";")')" "trigger|$p"
+  eq "$(jq -c '.ended | [.how, .quote]' "$CLARIFY_HOME/sessions/$SID/cycle-1.json")" '["dropped","different topic"]'
+  eq "$(c status --trace)" "ARMED ASKED ANSWERING ARMED"
+}
+test_cycle_ends_and_a_second_cycle_starts() {
+  new_session; say "Rename notes.txt. ask me questions to clarify" >/dev/null; c none --reason r >/dev/null; c playback <<<"$PLOW" >/dev/null
+  out=$(say "thanks"); eq "$out" "" output; eq "$(st .state)" IDLE; eq "$(jq -r '.ended.how' "$CLARIFY_HOME/sessions/$SID/cycle-1.json")" completed
+  say "Now the header. ask me questions to clarify" >/dev/null; eq "$(st '.state + " " + (.cycle|tostring)')" "ARMED 2"
+  eq "$(c status --trace)" "ARMED OPEN IDLE ARMED"
+  waiting; text=$(say "hmm, what would the pull request say?" | ctx); has "$text" "high-risk steps are waiting for the owner's go: 3."; eq "$(st .state)" WAITING
+  say "start over. ask me questions to clarify" >/dev/null; eq "$(st '.state + " " + (.cycle|tostring)')" "ARMED 2"
+  eq "$(jq -r '.ended.how' "$CLARIFY_HOME/sessions/$SID/cycle-1.json")" superseded
+}
+test_playback_and_go_are_recorded_in_the_ledger() {
+  answered; out=$(c playback <<<"$(jq -c '.steps[2].categories = ["send", "push", "send"]' <<<"$P3")")
+  eq "$(led '.playbacks[-1] | [.turn, (.steps | map([.n, .risk, .reason, .categories, .confirmed]))] | tojson')" \
+    '[2,[[1,"low",null,[],null],[2,"low",null,[],null],[3,"high","publishes outside this machine",["push","send"],null]]]' steps
+  eq "$(led .block_kind)" playback; eq "$(c show)" "$out" "show prints the playback"
+  out=$(c go --quote "" <<<"go" 2>&1); eq $? 1 "exit of an empty --quote"; has "$out" "the owner's words are needed"
+  say "$(printf 'yes,\ngo ahead')" >/dev/null; out=$(c go <<<"$(printf '  yes,\ngo ahead\n')"); eq $? 0 exit
+  has "$out" '(you said "yes, go ahead")'; eq "$(led '.playbacks[-1].go | tojson')" '{"turn":3,"quote":"yes,\ngo ahead"}' go
+  eq "$(cut -f3-6 "$CLARIFY_HOME/sessions/$SID/trace.tsv" | tail -n 3 | tr '\t' ' ')" "$(printf 'playback ANSWERING WAITING waiting: 3\nprompt:reply WAITING WAITING \ngo WAITING OPEN steps 3')" trace
+}
+test_status_prints_the_counts() {
+  answered; out=$(c status)
+  has "$out" "state: ANSWERING   cycle: 1   mode: gate   flags: none"; has "$out" "questions: 0 open, 2 answered, 0 assumed, 0 parked"; has "$out" "unlocked: none"
+}
+test_lifecycle_every_command_in_every_state() {   # the state-by-command table of the contract
+  idle() { new_session; }
+  armed() { new_session; say "Update the footer. ask me questions to clarify" >/dev/null; }
+  opened() { waiting; say "go" >/dev/null; c go --quote go >/dev/null; }
+  try() { # <state builder> <command> <wanted exit>
+    $1; case $2 in
+      ask) c ask <<<"$QOPEN" ;; answer) c answer <<<"$A2" ;; none) c none --reason r ;;
+      playback) c playback <<<"$PLOW" ;; go) c go --quote go ;; drop) c drop --quote "1. a" ;;
+    esac >/dev/null 2>&1; eq $? "$3" "$2 in $1"
+  }
+  #               ask answer none playback go drop
+  set -- idle     1   1      1    1        1  1 \
+         armed    0   1      0    1        1  1 \
+         asked    0   1      1    1        1  1 \
+         replied  0   0      0    0        1  0 \
+         waiting  0   1      1    0        1  1 \
+         opened   0   1      1    0        1  1
+  while [ $# -gt 0 ]; do
+    b=$1; i=2; for cmd in ask answer none playback go drop; do try "$b" "$cmd" "${!i}"; i=$((i + 1)); done; shift 7
+  done
 }
 
 # ---- run ----------------------------------------------------------------------
