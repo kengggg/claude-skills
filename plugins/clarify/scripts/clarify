@@ -527,37 +527,48 @@ def step_err($n; $advp):
    waiting: ($wait | map(tostring) | join(", "))}
 JQ
 
-IFS= read -r -d '' T_PBLOCK <<'JQ' || true
-# The playback block of the latest playback. input: the ledger.
-. as $led
-| ($led.playbacks | last) as $p
-| ($led.questions | sort_by(.n)) as $qs
-| [$qs[] | select(.status == "answered") | "\(.n). \(.reading) (you said \"\(.said)\")"] as $decisions
-| ([$p.assumptions[] | "- " + .]
-   + [$qs[] | select(.status == "assumed") | ([(.options // [])[] | select(.recommended == true)] | first) as $o
-      | "- Question \(.n) unanswered, took the recommended option: (\($o.key)) \($o.text)"]) as $assumed
-| [$qs[] | select(.status == "parked") | "- \(.n). \(.text)"] as $undecided
-| [$p.steps[] | select(.risk == "high") | .n] as $high
-| [$p.steps[] | select(.risk == "high" and .confirmed == null) | .n] as $wait
-| ($wait | map(tostring) | join(", ")) as $w
-| ["What I understood (clarify \($led.cycle))"] + [$p.understood[] | "- " + .]
-  + ["", "Decisions"]
-  + (if $decisions != [] then $decisions
-     elif $led.none != [] then ["- none: no questions were needed (\($led.none | last | .reason))"]
-     else ["- none: no question was answered"] end)
-  + ["", "Assumptions (not asked; say if wrong)"] + (if $assumed != [] then $assumed else ["- none"] end)
-  + (if $undecided != [] then ["", "Undecided"] + $undecided else [] end)
-  + ["", "Plan"]
-  + [$p.steps[] | "\(.n). \(.text)    " + (if .risk == "low" then "low"
-       else "HIGH: \(.reason)" + (if .confirmed == "named" then " (you named it: \"\(.named_quote)\")" else "" end) end)]
-  + [""]
-  + (if $high == [] then ["Next: no step is high risk. I will carry out the plan now."]
-     elif $wait == [] then ["Next: every high-risk step was named in your advance go. I will carry out the plan now."]
-     else [(if $wait[0] > 1 then "Next: I will do the steps before step \($wait[0]) now. High-risk steps waiting for your go: \($w)."
-            else "Next: nothing starts yet. High-risk steps waiting for your go: \($w)." end),
-           "Reply \"go\" to approve them, or tell me what to change."] end)
-| join("\n")
+IFS= read -r -d '' T_PBDEF <<'JQ' || true
+# The lines of the playback block of the latest playback, or of its Markdown export
+# ($export true: "## " headings, no Next line, a plan line is "<n>. <text>" plus
+# " (high risk: <reason>)"). Both read the same fields and share every line builder.
+# input: the ledger.
+def pb($export):
+  . as $led
+  | ($led.playbacks | last) as $p
+  | ($led.questions | sort_by(.n)) as $qs
+  | [$qs[] | select(.status == "answered") | "\(.n). \(.reading) (you said \"\(.said)\")"] as $decisions
+  | ([$p.assumptions[] | "- " + .]
+     + [$qs[] | select(.status == "assumed") | ([(.options // [])[] | select(.recommended == true)] | first) as $o
+        | "- Question \(.n) unanswered, took the recommended option: (\($o.key)) \($o.text)"]) as $assumed
+  | [$qs[] | select(.status == "parked") | "- \(.n). \(.text)"] as $undecided
+  | [$p.steps[] | select(.risk == "high") | .n] as $high
+  | [$p.steps[] | select(.risk == "high" and .confirmed == null) | .n] as $wait
+  | ($wait | map(tostring) | join(", ")) as $w
+  | def head($plain; $md): if $export then "## " + $md else $plain end;
+    [head("What I understood (clarify \($led.cycle))"; "What I understood")] + [$p.understood[] | "- " + .]
+    + ["", head("Decisions"; "Decisions")]
+    + (if $decisions != [] then $decisions
+       elif $led.none != [] then ["- none: no questions were needed (\($led.none | last | .reason))"]
+       else ["- none: no question was answered"] end)
+    + ["", head("Assumptions (not asked; say if wrong)"; "Assumptions")] + (if $assumed != [] then $assumed else ["- none"] end)
+    + (if $undecided != [] then ["", head("Undecided"; "Undecided")] + $undecided else [] end)
+    + ["", head("Plan"; "Plan")]
+    + [$p.steps[] | if $export then "\(.n). \(.text)" + (if .risk == "high" then " (high risk: \(.reason))" else "" end)
+       else "\(.n). \(.text)    " + (if .risk == "low" then "low"
+         else "HIGH: \(.reason)" + (if .confirmed == "named" then " (you named it: \"\(.named_quote)\")" else "" end) end) end]
+    + (if $export then []
+       else [""]
+         + (if $high == [] then ["Next: no step is high risk. I will carry out the plan now."]
+            elif $wait == [] then ["Next: every high-risk step was named in your advance go. I will carry out the plan now."]
+            else [(if $wait[0] > 1 then "Next: I will do the steps before step \($wait[0]) now. High-risk steps waiting for your go: \($w)."
+                   else "Next: nothing starts yet. High-risk steps waiting for your go: \($w)." end),
+                  "Reply \"go\" to approve them, or tell me what to change."] end)
+       end);
 JQ
+T_PBLOCK="$T_PBDEF"'
+pb(false) | join("\n")'
+T_EXPORT="$T_PBDEF"'
+pb(true) | join("\n")'
 
 # What to do next, for a state: the hint of a refusal for a command that is not valid there.
 state_hint() {   # <state>
@@ -1285,6 +1296,9 @@ r_questions() {   # <round> [ledger file] [true]
 # The playback block of the latest playback in a ledger file.
 r_playback() { j_get "$1" -r "$T_PBLOCK"; }   # <ledger file>
 
+# The Markdown export of the latest playback: the same lines, other headings.
+r_export() { j_get "$1" -r "$T_EXPORT"; }   # <ledger file>
+
 # The failure notice for the owner, from fail_unseen.
 r_notice() { printf "$MSG_NOTICE" "$FAIL_NEW" "$FAIL_LAST" "$SELF"; }
 
@@ -1463,7 +1477,8 @@ hook_run() {   # <prompt|tool|stop>
 usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
   echo "commands: ask, answer, none [--reason <text>], playback, go [--quote <text>], drop [--quote <text>]," >&2
-  echo "          show, status [--trace], protocol [--section <name>], classify, hook <prompt|tool|stop>," >&2
+  echo "          show, status [--trace], export, protocol [--section <name>], doctor, classify," >&2
+  echo "          hook <prompt|tool|stop>," >&2
   echo "          check-block --message-file <file>, toolclass [--tmpdir <dir>] [--home <dir>]" >&2
 }
 
@@ -1518,6 +1533,67 @@ cmd_status() {   # [trace]
   r_status
 }
 
+# The Markdown export of the current cycle's latest playback. Writes nothing.
+cmd_export() {
+  local n
+  [ -e "$S/state.json" ] || { echo "clarify: no playback yet (no clarify cycle in this session)" >&2; return 1; }
+  led_file || return
+  n=$(j_get "$LED" '.playbacks | length') || return
+  [ "$n" -gt 0 ] || { echo "clarify: no playback yet in this cycle. Next: ask, or none then playback" >&2; return 1; }
+  r_export "$LED"
+}
+
+# One line per check, each opened by a status word of six characters; exit 1 when
+# any line is FAIL. It needs no session. It writes nothing, except that it creates
+# the data directory (left empty) to find out whether it can.
+cmd_doctor() {
+  local fails=0 hb= ago= cutoff= recent= n=0 hooks=
+  say_() { printf '%-6s%s\n' "$1" "$2"; [ "$1" != FAIL ] || fails=$((fails + 1)); }
+  say_ ok "bash ${BASH_VERSION:-unknown}"
+  if command -v jq >/dev/null && [ "$(jq -n '"a" | test("a")' 2>/dev/null)" = true ]; then
+    say_ ok "jq $(jq --version 2>/dev/null)"
+  else
+    say_ FAIL "jq: not found, or it has no regex support"
+  fi
+  if mkdir -p "$CLARIFY_HOME" 2>/dev/null && [ -d "$CLARIFY_HOME" ] && [ -w "$CLARIFY_HOME" ]; then
+    say_ ok "data directory: $CLARIFY_HOME"
+  else
+    say_ FAIL "data directory: $CLARIFY_HOME cannot be created or written"
+  fi
+  hooks=${SELF%/*}/../hooks/hooks.json
+  if [ -f "$hooks" ] && n=$(jq -r '[.hooks | keys[] | select(. == "UserPromptSubmit" or . == "PreToolUse" or . == "Stop")] | length' "$hooks" 2>/dev/null) && [ "$n" = 3 ]; then
+    say_ ok "hooks file: 3 events"
+  else
+    say_ FAIL "hooks file: $hooks is missing, damaged, or lacks one of UserPromptSubmit, PreToolUse, Stop"
+  fi
+  if [ -s "$CLARIFY_HOME/heartbeat" ]; then
+    read -r hb <"$CLARIFY_HOME/heartbeat"
+    ago=$(jq -nr --arg t "$hb" '
+      (now - ($t | fromdateiso8601)) as $s
+      | if $s < 0 then empty
+        elif $s < 120 then "\($s | floor) seconds ago"
+        elif $s < 7200 then "\($s / 60 | floor) minutes ago"
+        elif $s < 172800 then "\($s / 3600 | floor) hours ago"
+        else "\($s / 86400 | floor) days ago" end' 2>/dev/null)
+    say_ ok "last prompt hook: $hb${ago:+ ($ago)}"
+  else
+    say_ warn "no prompt hook has run yet (it writes the heartbeat on every prompt; if you expected one, the hooks are not registered)"
+  fi
+  if [ -s "$CLARIFY_HOME/fail.log" ]; then
+    cutoff=$(jq -rn 'now - 604800 | todate' 2>/dev/null)
+    recent=$(awk -F '\t' -v c="$cutoff" '$1 >= c' "$CLARIFY_HOME/fail.log")
+  fi
+  if [ -z "$recent" ]; then
+    say_ ok "no gate failures"
+  else
+    n=$(printf '%s\n' "$recent" | wc -l); n=$((n + 0))
+    say_ FAIL "gate failures: $n (last 7 days; the last five follow: time, session, where, message)"
+    printf '%s\n' "$recent" | tail -n 5 | sed 's/^/        /'
+  fi
+  echo "To delete all clarify data: rm -r $CLARIFY_HOME"
+  [ "$fails" -eq 0 ]
+}
+
 # The protocol of this session's cycle (core, mode, flags), or one section of it.
 # With no cycle yet, {{CYCLE}} is the number the first cycle will get.
 cmd_protocol() {   # [section name]
@@ -1555,7 +1631,7 @@ main() {
     hook) hook_run "${1:-}"; return ;;
     classify) classify_prompt; return ;;
     toolclass) cmd_toolclass "$@"; return ;;
-    ask | answer | none | playback | go | drop | show | status | protocol | check-block) ;;
+    ask | answer | none | playback | go | drop | show | status | export | protocol | doctor | check-block) ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
       usage
@@ -1574,6 +1650,7 @@ main() {
       *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
     esac
   done
+  if [ "$cmd" = doctor ]; then cmd_doctor; return; fi   # needs no session
   cmd_session "$sid" || return 2
   case $cmd in
     check-block) [ -n "$msgfile" ] || { usage; return 2; }; cmd_check_block "$msgfile"; return ;;
@@ -1588,6 +1665,7 @@ main() {
       m_quoted "$cmd" "$quote" ;;
     show) cmd_show ;;
     status) cmd_status "$with_trace" ;;
+    export) cmd_export ;;
     protocol) cmd_protocol "$sect" ;;
   esac
 }

@@ -725,6 +725,33 @@ test_stop_fails_open() {
   printf '{"v":1,"sta' >"$CLARIFY_HOME/sessions/$SID/state.json"; eq "$(stop "x")" 0 "damaged state"
 }
 
+test_export_prints_markdown_from_the_ledger() {
+  waiting; out=$(c export); eq $? 0 exit
+  has "$out" "## Decisions"; has "$out" '1. every page, overrides included (you said "a")'
+  has "$out" "## Assumptions"; has "$out" "## Plan"; has "$out" "3. Push the branch and open a pull request (high risk: publishes outside this machine)"
+  eq "$(ls -A "$WORK")" "" "export writes nothing into the project"
+  asked; out=$(c export 2>&1); eq $? 1 exit; has "$out" "no playback yet"
+}
+test_doctor_reports_each_check() {
+  new_session; out=$(c doctor); has "$out" "ok    bash"; has "$out" "ok    jq"; has "$out" "ok    data directory: $CLARIFY_HOME"
+  has "$out" "ok    hooks file: 3 events"; has "$out" "warn  no prompt hook has run yet"
+  say "ask me questions to clarify" >/dev/null; out=$(c doctor); eq $? 0 exit; has "$out" "ok    last prompt hook:"; has "$out" "ok    no gate failures"
+  printf 'x' >"$CLARIFY_HOME/sessions/$SID/state.json"; say "hello" >/dev/null
+  out=$(c doctor); eq $? 1 exit; has "$out" "FAIL  gate failures: 1"; has "$out" "To delete all clarify data: rm -r $CLARIFY_HOME"
+}
+test_skill_file_points_at_the_script() {
+  f=$PLUGIN/skills/clarify/SKILL.md
+  eq "$(sed -n '1p' "$f")" "---"; has "$(sed -n '2,6p' "$f")" "name: clarify"; has "$(cat "$f")" 'scripts/clarify" protocol'
+  hasnt "$(cat "$f")" "hooks:"; is test "$(wc -c <"$f")" -lt 3000
+}
+test_structure_hook_field_names_stay_in_the_adapter() {
+  out=$(awk '/^# ==== adapter: claude code/ {a = 1} /^# ==== end adapter/ {a = 0} !a && /hookSpecificOutput|permissionDecision|tool_input|tool_name|last_assistant_message|stop_hook_active|additionalContext|systemMessage/ {print NR}' "$CLARIFY_SH")
+  eq "$out" "" "lines outside the adapter that name Claude Code hook fields"
+}
+test_structure_no_shortcut_commands() {
+  for cmd in off open unlock skip release confirm; do out=$(clarify "$cmd" 2>&1); eq $? 2 "exit of '$cmd'"; has "$out" "unknown command"; done
+}
+
 # ---- run ----------------------------------------------------------------------
 
 ran=0
