@@ -4,6 +4,11 @@
 
 set -u
 
+CLARIFY_HOME=${CLARIFY_HOME:-$HOME/.clarify}
+# The path this script was started with, made absolute without resolving links.
+case $0 in /*) SELF=$0 ;; *) SELF=$PWD/$0 ;; esac
+PROTOCOL=${SELF%/*}/../protocol.md
+
 # ==== tables
 
 IFS= read -r -d '' T_CLASSIFY <<'JQ' || true
@@ -35,13 +40,402 @@ JQ
 # Reads a prompt on stdin, prints the classification as one JSON object.
 classify_prompt() { jq -Rs "$T_CLASSIFY"; }
 
+IFS= read -r -d '' T_SECTIONS <<'JQ' || true
+# protocol.md, cut into its sections and filled in.
+# input: none. $proto: the text of protocol.md. $names: section names, space separated.
+# $cap: the most characters to print (0: no limit). The other variables fill the placeholders.
+# A section starts after its line "<!-- section: <name> -->" and runs to the next one.
+def sections:
+  reduce (split("\n")[]) as $l ({cur: null, out: {}};
+    if ($l | startswith("<!-- section: ")) and ($l | endswith(" -->")) then
+      .cur = ($l | ltrimstr("<!-- section: ") | rtrimstr(" -->")) | .out[.cur] = []
+    elif .cur == null then .
+    else .out[.cur] += [$l] end)
+  | .out | map_values(until(length == 0 or .[-1] != ""; .[:-1]) | join("\n"));
+# Fills each {{NAME}} that has a non-empty value in $v, in one pass, so a value
+# put in is never searched again. A placeholder without a value stays as written.
+def fill($v):
+  split("{{") as $parts
+  | $parts[0] + ([$parts[1:][] | . as $p
+      | ([$v | to_entries[] | . as $e | select($e.value != "" and ($p | startswith($e.key + "}}")))] | first) as $e
+      | if $e then $e.value + ($p | ltrimstr($e.key + "}}")) else "{{" + $p end] | add // "");
+# Keeps the text within $n characters: drops lines from the end and says so.
+def cap($n):
+  if length <= $n then .
+  else "(cut: run the protocol command for the rest)" as $c
+    | reduce split("\n")[] as $l ({out: "", full: false};
+        if .full then .
+        elif (.out | length) + ($l | length) + 1 + ($c | length) <= $n then .out += $l + "\n"
+        else .full = true end)
+    | .out + $c
+  end;
+($proto | sections) as $s
+| [$names | split(" ")[] | select(. != "")
+   | $s[.] // ("clarify: unknown section '" + . + "'\n" | halt_error(1))]
+| join("\n\n")
+| fill({CMD: $CMD, SID: $SID, CYCLE: $CYCLE, OPEN: $OPEN, STEPS: $STEPS, BLOCK: $BLOCK, COUNT: $COUNT, LAST: $LAST})
+| if $cap > 0 then cap($cap) else . end
+JQ
+
+MSG_DAMAGED="clarify: the state of this session cannot be read. Run: clarify doctor"
+# The failure notice: how many failures, the newest as "<where>: <message>", this script's path.
+MSG_NOTICE='clarify: the gate was unavailable %s time(s) since your last message (last: %s). Run: bash "%s" doctor'
+
 # ==== store
+
+# A session id is 1 to 128 of A-Z a-z 0-9 . _ - and not "." or "..". The set is
+# spelled out (no ranges), so no locale can widen it.
+sid_ok() {
+  case $1 in
+    '' | . | .. | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+  esac
+  [ ${#1} -le 128 ]
+}
+
+# Sets SID and S, the session's directory (which exists only once a cycle has started).
+use_session() {   # <id>
+  sid_ok "$1" || { echo "clarify: bad session id" >&2; return 2; }
+  SID=$1
+  S=$CLARIFY_HOME/sessions/$1
+}
+
+# NOW: the time, taken once per run.
+stamp() { [ -n "${NOW:-}" ] || NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); }
+
+# SCRATCH: a directory for this run, removed when the script exits.
+scratch() {
+  [ -z "${SCRATCH:-}" ] || return 0
+  SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/clarify.XXXXXX") || return 1
+  trap 'rm -rf "$SCRATCH"' EXIT
+}
+
+# Runs jq on a store file. A missing, empty or unreadable file is reported as damaged.
+j_get() {   # <file> <jq args...>
+  local f=$1; shift
+  { [ -s "$f" ] && jq "$@" "$f" 2>/dev/null; } || { echo "$MSG_DAMAGED" >&2; return 2; }
+}
+
+# Rewrites a store file atomically: <file>.tmp.<pid>, then mv. With -n first the
+# filter runs on null and makes a new file; otherwise the file must exist and parse.
+j_put() {   # <file> [-n] <jq args...>
+  local f=$1 tmp=$1.tmp.$$ src=$1; shift
+  [ "${1:-}" != -n ] || src=
+  if [ -n "$src" ] && [ ! -s "$src" ]; then echo "$MSG_DAMAGED" >&2; return 2; fi
+  jq "$@" ${src:+"$src"} >"$tmp" 2>/dev/null || { rm -f "$tmp"; echo "$MSG_DAMAGED" >&2; return 2; }
+  mv -f "$tmp" "$f"
+}
+
+st_get() { j_get "$S/state.json" -r "$@"; }   # <jq filter> [jq args]
+st_put() { j_put "$S/state.json" "$@"; }       # [-n] <jq args...> <filter>
+
+# LED: the current ledger, cycle-<CYCLE>.json. CYCLE is read from the state once
+# per run, unless the machine has set it (a new cycle).
+led_file() {
+  [ -n "${CYCLE:-}" ] || CYCLE=$(st_get .cycle) || return 2
+  LED=$S/cycle-$CYCLE.json
+}
+led_get() { led_file && j_get "$LED" -r "$@"; }
+led_put() { led_file && j_put "$LED" "$@"; }
+
+# Takes the session's lock, a directory. Waits up to 3 s in 0.1 s steps. A lock
+# older than 10 s was left by a writer that died, and is taken over. A lock with
+# no time in it gets the time it was first seen.
+lock_take() {
+  local i=0 at now
+  until mkdir "$S/lock" 2>/dev/null; do
+    now=$(date +%s); at=
+    [ -f "$S/lock/at" ] && read -r at <"$S/lock/at"
+    case $at in '' | *[!0123456789]*) at=$now; echo "$now" >"$S/lock/at" 2>/dev/null ;; esac
+    if [ $((now - at)) -gt 10 ]; then rm -rf "$S/lock"; continue; fi
+    i=$((i + 1))
+    [ "$i" -le 30 ] || { echo "clarify: the session is busy (its lock is held)" >&2; return 2; }
+    sleep 0.1
+  done
+  date +%s >"$S/lock/at"
+}
+
+# Runs a function holding the session's lock.
+locked() {   # <function> [args]
+  local rc
+  lock_take || return 2
+  "$@"; rc=$?
+  rm -rf "$S/lock"
+  return $rc
+}
+
+# Appends one line to the session's trace: utc, turn, event, from, to, detail.
+# TURN is the turn the event leaves the cycle at.
+trace() {   # <event> <from> <to> <detail>
+  stamp
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$NOW" "${TURN:--}" "$1" "$2" "$3" "$(printf '%s' "$4" | tr '\t\n' '  ')" >>"$S/trace.tsv"
+}
+
+# fail.log is tab separated: utc, sid, where, message. Fields keep only [A-Za-z0-9 .,:_/()-].
+fail_clean() { printf '%s' "$1" | LC_ALL=C tr '\t\n' '  ' | LC_ALL=C tr -cd 'A-Za-z0-9 .,:_/()-' | cut -c1-300; }
+fail_seen() {   # prints how many lines of fail.log have been announced
+  local n=
+  [ -f "$CLARIFY_HOME/fail.seen" ] && read -r n <"$CLARIFY_HOME/fail.seen"
+  case $n in '' | *[!0123456789]*) n=0 ;; esac
+  echo "$n"
+}
+
+# Appends one line to fail.log and keeps its last 200 lines; fail.seen goes down
+# by the lines cut, so failures not yet announced still count. Needs no jq.
+fail_log() {   # <where> <message>
+  local f=$CLARIFY_HOME/fail.log n seen
+  stamp
+  mkdir -p "$CLARIFY_HOME" 2>/dev/null
+  printf '%s\t%s\t%s\t%s\n' "$NOW" "$(fail_clean "${SID:--}")" "$(fail_clean "$1")" "$(fail_clean "$2")" >>"$f" || return 0
+  n=$(wc -l <"$f"); n=$((n + 0))
+  [ "$n" -gt 200 ] || return 0
+  tail -n 200 "$f" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f" || return 0
+  seen=$(($(fail_seen) - (n - 200)))
+  [ "$seen" -ge 0 ] || seen=0
+  echo "$seen" >"$CLARIFY_HOME/fail.seen"
+}
+
+# Failures not yet announced: FAIL_NEW (how many), FAIL_LAST ("<where>: <message>"
+# of the newest) and FAIL_TOTAL (the lines of fail.log). Needs no jq.
+fail_unseen() {
+  local f=$CLARIFY_HOME/fail.log seen line rest
+  FAIL_NEW=0; FAIL_LAST=; FAIL_TOTAL=0
+  [ -s "$f" ] || return 0
+  FAIL_TOTAL=$(wc -l <"$f"); FAIL_TOTAL=$((FAIL_TOTAL + 0))
+  seen=$(fail_seen)
+  [ "$seen" -le "$FAIL_TOTAL" ] || seen=0   # fail.log was removed or cut by hand: all of it is new
+  [ "$FAIL_TOTAL" -gt "$seen" ] || return 0
+  FAIL_NEW=$((FAIL_TOTAL - seen))
+  line=$(tail -n 1 "$f"); rest=${line%$'\t'*}
+  FAIL_LAST="${rest##*$'\t'}: ${line##*$'\t'}"
+}
+fail_mark_seen() { echo "$FAIL_TOTAL" >"$CLARIFY_HOME/fail.seen"; }
+
+# Removes session directories untouched for more than 30 days, never the current one.
+prune_old() {
+  [ -d "$CLARIFY_HOME/sessions" ] || return 0
+  find "$CLARIFY_HOME/sessions" -mindepth 1 -maxdepth 1 -type d -mtime +30 ! -name "$SID" -exec rm -rf {} + 2>/dev/null
+  return 0
+}
 
 # ==== machine
 
+# Every transition and decision, on normalised input. Works on the session S
+# (use_session) and prints plain text.
+
+# Whether a classification (jq's compact output) has <field> true.
+m_says() { case $2 in *"\"$1\":true"*) return 0 ;; esac; return 1; }   # <field> <classification>
+
+# The owner's prompt: the prompt table. Prints the text to add to the agent's context, if any.
+# The classification may be given (the adapter computes it while reading the hook input).
+m_prompt() {   # <cwd> [classification], the prompt on stdin
+  local cwd=$1 class=${2:-} pf
+  # The common case first, with no further process: no cycle in this session and no phrase.
+  if [ -n "$class" ] && [ ! -e "$S/state.json" ] && ! m_says trigger "$class"; then return 0; fi
+  scratch || return 1
+  pf=$SCRATCH/m_prompt
+  cat >"$pf" || return 1
+  [ -n "$class" ] || class=$(jq -cRs "$T_CLASSIFY" <"$pf") || return 1
+  [ -e "$S/state.json" ] || m_says trigger "$class" || return 0
+  mkdir -p "$S" || return 1
+  locked m_prompt_locked "$cwd" "$class" "$pf"
+}
+
+m_prompt_locked() {   # <cwd> <classification> <prompt file>
+  local cwd=$1 class=$2 pf=$3 from=IDLE kind=other line
+  CYCLE=0 TURN=0
+  if [ -e "$S/state.json" ]; then
+    line=$(st_get '[(.state // ""), (.cycle | tostring), (.turn | tostring)] | join("\u001f")') || return
+    IFS=$'\037' read -r from CYCLE TURN <<<"$line"
+    case $CYCLE$TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  fi
+  # A prompt that fits several columns takes the first of: re-ask, trigger, release.
+  if m_says trigger "$class"; then kind=trigger
+  elif m_says release "$class"; then kind=release
+  fi
+  case $from in
+    IDLE)
+      [ "$kind" = trigger ] || return 0   # a release or any other prompt: nothing
+      m_new_cycle "$cwd" "$class" "$pf" || return
+      m_protocol ;;
+    ARMED)
+      case $kind in
+        release) m_release "$from" "$class" "$pf" ;;
+        trigger) m_merge "$from" "$kind" "$class" "$pf" && m_protocol ;;
+        *) m_merge "$from" "$kind" "$class" "$pf" && section armed ;;
+      esac ;;
+    ASKED | ANSWERING | WAITING | OPEN)
+      # Only the release column so far: any other prompt leaves the state as it is.
+      case $kind in
+        release) m_release "$from" "$class" "$pf" ;;
+      esac ;;
+    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+  esac
+}
+
+# Appends the prompt to the ledger, then applies [extra filter] to it ($t is the turn).
+m_led_prompt() {   # <kind> <classification> <prompt file> [extra filter]
+  led_put --arg kind "$1" --argjson c "$2" --rawfile p "$3" --argjson t "$TURN" --arg now "$NOW" \
+    '.prompts += [{turn: $t, at: $now, kind: $kind, advance_go: $c.flags.advance_go, text: $p}]'"${4:+ | $4}"
+}
+
+# A new cycle at ARMED, from no cycle or IDLE: a new ledger, a new state.
+m_new_cycle() {   # <cwd> <classification> <prompt file>
+  stamp
+  CYCLE=$((CYCLE + 1)) TURN=1
+  led_put -n --arg sid "$SID" --argjson n "$CYCLE" --arg root "$1" --arg now "$NOW" \
+    '{v: 1, session: $sid, cycle: $n, started: $now, root: $root, prompts: [],
+      questions: [], none: [], playbacks: [], block: null, block_kind: null, ended: null}' || return
+  m_led_prompt trigger "$2" "$3" || return
+  st_put -n --arg sid "$SID" --argjson n "$CYCLE" --arg root "$1" --arg now "$NOW" --argjson c "$2" \
+    '{v: 1, session: $sid, cycle: $n, state: "ARMED", mode: $c.mode, flags: $c.flags,
+      more_pending: $c.flags.more, none: false, round: 0,
+      turn: 1, asked_turn: null, playback_turn: null, answers_this_reply: 0,
+      unlocked: [], root: $root, stop: {turn: 1, refusals: 0}, updated: $now}' || return
+  trace prompt:trigger IDLE ARMED "cycle $CYCLE"
+  prune_old
+}
+
+# The prompt joins the cycle: the next turn; its flags merge, and so does its mode for a trigger.
+m_merge() {   # <state> <kind> <classification> <prompt file>
+  stamp
+  TURN=$((TURN + 1))
+  m_led_prompt "$2" "$3" "$4" || return
+  st_put --arg kind "$2" --argjson c "$3" --argjson t "$TURN" --arg now "$NOW" \
+    '.turn = $t | .updated = $now
+     | reduce ($c.flags | keys_unsorted[]) as $k (.; .flags[$k] = ((.flags[$k] // false) or $c.flags[$k]))
+     | .more_pending = (.more_pending or $c.flags.more)
+     | if $kind == "trigger" and $c.mode == "interview" then .mode = "interview" else . end' || return
+  trace "prompt:$2" "$1" "$1" ""
+}
+
+# The owner's words release the gate: the cycle ends, the state is IDLE.
+m_release() {   # <state> <classification> <prompt file>
+  stamp
+  TURN=$((TURN + 1))
+  m_led_prompt release "$2" "$3" '.ended = {how: "released", turn: $t, quote: null}' || return
+  st_put --argjson t "$TURN" --arg now "$NOW" '.state = "IDLE" | .turn = $t | .updated = $now' || return
+  trace prompt:release "$1" IDLE ""
+  section released
+}
+
+# The sections a trigger injects: core, the mode, then each set flag in the order teach, advance_go, more.
+m_protocol_names() {
+  st_get '"core " + .mode + ([("teach", "advance_go", "more") as $f | select(.flags[$f]) | " " + $f] | add // "")'
+}
+# The protocol for the current cycle, as injected: at most 9,500 characters.
+m_protocol() {
+  local names
+  names=$(m_protocol_names) || return
+  sections 9500 $names
+}
+
 # ==== render
 
+# The three status lines, from the state and the current ledger.
+r_status() {
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  st_get --slurpfile l "$LED" '
+    def names: if length == 0 then "none" else join(", ") end;
+    def count($s): [$l[0].questions[] | select(.status == $s)] | length;
+    "state: \(.state)   cycle: \(.cycle)   mode: \(.mode)   flags: \([.flags | to_entries[] | select(.value) | .key] | names)",
+    "questions: \(count("open")) open, \(count("answered")) answered, \(count("assumed")) assumed, \(count("parked")) parked",
+    "unlocked: \(.unlocked | names)"'
+}
+
+# The failure notice for the owner, from fail_unseen.
+r_notice() { printf "$MSG_NOTICE" "$FAIL_NEW" "$FAIL_LAST" "$SELF"; }
+
 # ==== adapter: claude code
+
+# Everything that knows Claude Code's hook JSON lives between this line and "end adapter".
+
+# Reads the hook JSON on stdin into H_SID, H_CWD, H_TOOL and, for a prompt hook,
+# H_CLASS (the prompt's classification, compact JSON); writes $H_DIR/input.json
+# and $H_DIR/prompt (the prompt, byte for byte). One jq call: it runs on every prompt.
+a_read() {
+  local prog json
+  prog='def classify: (
+'"$T_CLASSIFY"'
+);
+def field: tostring | if test("[\n\u001f]") then error("a hook field holds a line break") else . end;
+([(.session_id // "" | field), (.cwd // "" | field), (.tool_name // "" | field),
+  (if $hook == "prompt" then (.prompt // "" | tostring | classify | tojson) else "" end)] | join("\u001f"))
++ "\n" + tojson + "\n" + (.prompt // "" | tostring)'
+  jq -j --arg hook "$H_HOOK" "$prog" >"$H_DIR/read" || return 1
+  { IFS=$'\037' read -r H_SID H_CWD H_TOOL H_CLASS && IFS= read -r json; } <"$H_DIR/read" || return 1
+  printf '%s\n' "$json" >"$H_DIR/input.json"
+  tail -n +3 "$H_DIR/read" >"$H_DIR/prompt"
+}
+
+# Prints the answer to a prompt hook: <text> added to the agent's context, and
+# <notice> shown to the owner. Nothing when both are empty.
+a_context() {   # <text> [notice]
+  [ -n "$1" ] || [ -n "${2:-}" ] || return 0
+  jq -cn --arg t "$1" --arg m "${2:-}" '
+    (if $t == "" then {} else {hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $t}} end)
+    + (if $m == "" then {} else {systemMessage: $m} end)'
+}
+
+# The one answer that needs no jq.
+a_nojq() { echo '{"systemMessage":"clarify: jq was not found, so the clarify gate is off. Install jq 1.6 or later."}'; }
+
+# Two blocks of text, joined by a blank line when both are there.
+a_join() { if [ -n "$1" ] && [ -n "$2" ]; then printf '%s\n\n%s' "$1" "$2"; else printf '%s' "$1$2"; fi; }
+
+h_prompt() {
+  local text
+  a_read || return
+  use_session "$H_SID" || return
+  text=$(m_prompt "$H_CWD" "$H_CLASS" <"$H_DIR/prompt") || return
+  a_context "$(a_join "$N_CTX" "$text")" "$N_MSG"
+}
+h_tool() { :; }   # no gate decision yet: every tool call passes
+h_stop() { :; }   # no turn-end check yet: every turn may end
+
+# The hooks fail open. A handler runs in a subshell with its output captured:
+# status 0 prints that output; status 10 is a Stop refusal (the text goes to
+# stderr, exit 2); any other status logs one line to fail.log and prints nothing
+# of its own. A prompt hook first writes the heartbeat and works out the failure
+# notice, which goes out even when its handler then fails.
+hook_run() {   # <prompt|tool|stop>
+  local out rc err SID
+  case ${1:-} in prompt | tool | stop) ;; *) return 0 ;; esac
+  H_HOOK=$1 N_MSG= N_CTX= FAIL_NEW=0
+  exec 3>&2 2>/dev/null
+  if [ "$1" = prompt ]; then
+    stamp
+    mkdir -p "$CLARIFY_HOME" && echo "$NOW" >"$CLARIFY_HOME/heartbeat"
+    fail_unseen
+  fi
+  if ! command -v jq >/dev/null; then
+    fail_log "hook $1" "jq not found"
+    [ "$1" != prompt ] || a_nojq
+    return 0
+  fi
+  if [ "$FAIL_NEW" -gt 0 ]; then
+    N_MSG=$(r_notice)
+    N_CTX=$(P_COUNT=$FAIL_NEW P_LAST=$FAIL_LAST section notice)
+    fail_mark_seen
+  fi
+  if ! scratch; then
+    fail_log "hook $1" "no temp directory"
+    a_context "$N_CTX" "$N_MSG"
+    return 0
+  fi
+  H_DIR=$SCRATCH
+  out=$(h_"$1" 2>"$H_DIR/err"); rc=$?
+  case $rc in
+    0) [ -z "$out" ] || printf '%s\n' "$out" ;;
+    10) printf '%s\n' "$out" >&3; return 2 ;;
+    *)
+      err=; [ -s "$H_DIR/err" ] && read -r err <"$H_DIR/err"
+      [ -s "$H_DIR/read" ] && IFS=$'\037' read -r SID _ <"$H_DIR/read"   # the session, as given, for the log line
+      fail_log "hook $1" "${err:-status $rc}"
+      a_context "$N_CTX" "$N_MSG" ;;
+  esac
+  return 0
+}
 
 # ==== end adapter
 
@@ -49,23 +443,68 @@ classify_prompt() { jq -Rs "$T_CLASSIFY"; }
 
 usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
-  echo "commands: classify" >&2
+  echo "commands: status, protocol [--section <name>], classify, hook <prompt|tool|stop>" >&2
+}
+
+# The named sections of protocol.md, filled in and joined by blank lines, cut to
+# <cap> characters (0: no cut). {{CMD}}, {{SID}} and {{CYCLE}} come from SELF, SID
+# and CYCLE; the other placeholders from P_OPEN, P_STEPS, P_BLOCK, P_COUNT, P_LAST.
+sections() {   # <cap> <name>...
+  local cap=$1; shift
+  jq -nr --rawfile proto "$PROTOCOL" --arg names "$*" --argjson cap "$cap" \
+    --arg CMD "bash \"$SELF\"" --arg SID "${SID:-}" --arg CYCLE "${CYCLE:-}" \
+    --arg OPEN "${P_OPEN:-}" --arg STEPS "${P_STEPS:-}" --arg BLOCK "${P_BLOCK:-}" \
+    --arg COUNT "${P_COUNT:-}" --arg LAST "${P_LAST:-}" "$T_SECTIONS" || return 2
+}
+section() { sections 0 "$1"; }   # <name>
+
+# The session of a command: --session, else CLAUDE_CODE_SESSION_ID.
+cmd_session() {   # <id from --session, or empty>
+  local id=${1:-${CLAUDE_CODE_SESSION_ID:-}}
+  [ -n "$id" ] || { echo "clarify: no session id" >&2; return 2; }
+  use_session "$id"
+}
+
+cmd_status() {
+  if [ ! -e "$S/state.json" ]; then echo "state: IDLE   (no clarify cycle in this session)"; return 0; fi
+  r_status
+}
+
+# The protocol of this session's cycle (core, mode, flags), or one section of it.
+# With no cycle yet, {{CYCLE}} is the number the first cycle will get.
+cmd_protocol() {   # [section name]
+  local names="core gate"
+  CYCLE=1
+  if [ -e "$S/state.json" ]; then
+    CYCLE=$(st_get .cycle) && names=$(m_protocol_names) || return
+  fi
+  if [ -n "${1:-}" ]; then section "$1"; else sections 0 $names; fi
 }
 
 main() {
-  local cmd=${1:-}
+  local cmd=${1:-} sid= sect=
   if [ -z "$cmd" ]; then usage; return 2; fi
   shift
   case $cmd in
-    hook)
-      # Hooks fail open: an unknown hook does nothing and says nothing.
-      return 0 ;;
-    classify)
-      classify_prompt ;;
+    hook) hook_run "${1:-}"; return ;;
+    classify) classify_prompt; return ;;
+    status | protocol) ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
       usage
       return 2 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --session) [ $# -ge 2 ] || { usage; return 2; }; sid=$2; shift 2 ;;
+      --section) [ $# -ge 2 ] && [ "$cmd" = protocol ] || { usage; return 2; }; sect=$2; shift 2 ;;
+      *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
+    esac
+  done
+  cmd_session "$sid" || return 2
+  case $cmd in
+    status) cmd_status ;;
+    protocol) cmd_protocol "$sect" ;;
   esac
 }
 
