@@ -10,7 +10,7 @@ What happens, in order:
 4. The agent plays back what it understood, what it assumed and the steps it plans.
 5. It does the low-risk steps. For a high-risk step (a push, a delete, a message sent to someone) it waits for your `go`.
 
-Until step 4 is done, hooks refuse every file edit, every shell command that changes something and every MCP tool that writes. Reading and searching still work. The point: the agent cannot start before you have been heard.
+Until step 4 is done, a hook refuses file edits, shell commands that match its list of changing commands, and MCP tools whose names say they change something. Reading and searching still work. The point: the agent should not start before you have been heard. This is a guardrail with known gaps, listed below.
 
 The plugin is one bash script (`scripts/clarify`) plus three hooks. It sends nothing anywhere.
 
@@ -82,68 +82,78 @@ To try it without installing, from a clone of this repository: `claude --plugin-
 
 ## The phrases
 
-There is no slash command. The hook reads your prompt and looks for a phrase, in any capitalisation. Small typos and a few close wordings also work. Your prompt can have other text before or after the phrase, in any language.
+There is no slash command. The hook reads your prompt and looks for a phrase, in any capitalisation. A few typos and close wordings also match. Your prompt can have other text before or after the phrase, in any language.
 
 | You write | What happens |
 |---|---|
-| `ask me questions to clarify` | Gate mode: one round of 1 to 7 questions, then a second round only if something important is still open. |
-| `interview me`, `ask me step by step` | Interview mode: one question per turn, each with a plain explanation and an example. You can answer "not sure yet" and come back to it. |
-| `i'm new to this`, `give me a hint for each`, `educate me as we go` | Teaching flag: every question comes with an explanation and an example. Works with both modes. |
-| `... or proceed if no questions`, `... go ahead if nothing is unclear` | Go in advance: if there is nothing to ask, the agent goes on. It covers only the high-risk steps you named in the same prompt. |
+| `ask me questions to clarify` (also `ask me ... clarification`, `ask me some clarifying questions`) | Gate mode: one round of 1 to 7 questions, then another round only if something important is still open. |
+| `interview me`, `ask me step by step`, `ask me ... one by one` | Interview mode: one question per turn, each with a plain explanation and an example. You can answer "not sure yet" and come back to it. |
+| `hint` or `hints`, `i'm new`, `zero knowledge`, `not a <word> person`, `educate me` | Teaching flag: every question comes with an explanation and an example. It does nothing alone: it works only in a prompt that also has a trigger phrase above. |
+| `or proceed`, `proceed if`, `go ahead if`, `if not, proceed`, `without waiting` | Go in advance: see the limits below. It also needs a trigger phrase in the same prompt. |
 | `ask me more questions to clarify` | More flag: the next round must hold at least one new question. |
-| `ask me the questions again`, `list the questions again` | Shows the open questions again. |
+| `ask me the questions again`, `list the questions again`, `show me the questions again` | Shows the open questions again (only while a question is open). |
 | `clarify off`, `skip the questions`, `stop asking` | Releases the gate. The cycle ends and the agent does what your message says. |
 
-A phrase inside a negation (`don't ask me questions to clarify`), inside a code block or inside a quoted question about the plugin does nothing. The full list of phrases the tests check is in `tests/fixtures/prompts.tsv`.
+A negation right before the phrase (`don't`, `do not`, `no need to`, `never`, `without`, `stop`) stops it from triggering. Text inside backticks or inside a code block is ignored. A phrase inside double quotes still triggers. The phrases the tests check are in `tests/fixtures/prompts.tsv`.
 
 ## Releasing the gate
 
-Type `clarify off`, `skip the questions` or `stop asking` in a prompt. Only your own typed words release it. The agent cannot release it for itself.
+Type `clarify off`, `skip the questions` or `stop asking` in a prompt. The hook releases the gate on those words, typed by you, and on nothing else.
 
-If you ask for something else while questions are open, the agent records that as a different request and drops the cycle.
+The agent has two commands of its own that also loosen the gate: `go` and `drop`. Each needs words quoted from your latest message. See the first limit below for what that check proves.
+
+If you reply to open questions with a different request, the agent is told to run `drop` with your words, which ends the cycle.
+
+The cycle also ends, and every go with it, when you send an ordinary prompt once no high-risk step is waiting (after your go, or after a playback that has none), and when a new trigger phrase starts a new cycle.
 
 ## What the gate refuses
 
-The hooks check three things. All of them run on your machine, as a script.
+Three hooks run on your machine, as one script: one on your prompt, one before tool calls, one when the agent tries to end its turn.
 
-- Every change before the playback. File edits (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), shell commands that change something, and MCP tools that write are refused. Reading, searching, `git status`, scripts that write only under the system temp directory and read-only subagents are allowed.
-- High-risk actions that you have not confirmed, after the playback. The categories are `remote`, `delete`, `push`, `merge`, `history`, `release`, `deploy`, `migrate`, `send`, `spend`, `access` and `outside` (a path outside the working directory). The agent must declare each in the playback. An action in a category the plan did not declare is refused too.
-- The plugin's own hook entry, at any time during a cycle. Running `clarify hook ...` from a Bash command is refused, so the agent cannot feed the gate made-up hook input. The `ask`, `answer`, `playback`, `go` and `drop` commands stay open to it.
-
-A fourth hook refuses to let the agent end a turn without printing the question block or the playback block.
+- Every change before the playback. Matching is by lists, not by understanding. Shell commands are matched against a fixed list of command forms (`git add`, `rm`, `mv`, `sed -i`, `npm install`, `docker run`, output redirects, and similar). Edits to files go by path. MCP tools go by words in the tool name: `create`, `update`, `write`, `edit`, `upload`, `insert`, `append`, `delete`, `send` and similar. Reading, searching, `git status`, scripts that write only under the system temp directory and read-only subagents are allowed. Whether the gate's hook also fires for a subagent's own tool calls was not checked.
+- High-risk actions you have not confirmed, after the playback. The categories are `remote`, `delete`, `push`, `merge`, `history`, `release`, `deploy`, `migrate`, `send`, `spend`, `access` and `outside` (a path outside the working directory). The agent must declare each in the playback; an action in a category the plan did not declare is refused. The same lists find the actions. `spend` can be declared in a playback, but nothing detects it.
+- The plugin's own hook entry, at any time during a cycle. Running `clarify hook ...` from a Bash command is refused, so the agent cannot feed the gate made-up hook input.
+- Ending a turn too early (the Stop hook). While questions are due, it refuses to let the agent end its turn without the question block, and after a playback without the playback block. It refuses at most twice per turn; after that it lets the turn end and logs it. It also lets a turn end while a background task is running, before the questions.
 
 ## A guardrail, not a sandbox
 
-This stops an agent that is following instructions from skipping them. It does not stop an agent, or a person, who is set on getting around it. Read these limits before you rely on it.
+This helps an agent that follows instructions to keep to them. It does not stop an agent, or a person, who is set on getting around it. Read these limits before you rely on it.
 
-- **The quote check proves the words are yours. It cannot tell if they mean yes.** `go` and `drop` need a quote that appears in one of your replies. After any reply, an agent could quote part of it and call `go` or `drop`. The check catches words you never wrote. It does not catch a loose reading of words you did write.
-- **A script run by an interpreter is not looked into.** `python3 some-script.py` or `node build.js` counts as running a script. The hook cannot see what the file does, so it does not treat it as a change.
-- **After the playback, a shell command can still rewrite the files under `~/.clarify`.** That is where the cycle state lives. The gate protects it during the cycle, not for good.
+- **The quote check proves the words are yours. It cannot tell if they mean yes.** `go` and `drop` need a quote of at least two characters that appears in your latest message. After any reply, an agent can quote part of it and call `go` or `drop`. The check catches words you never wrote. It does not catch a loose reading of words you did write.
+- **The same holds for a go in advance.** The agent may name a high-risk step with a quote from a prompt of yours that carried a go-in-advance phrase. The check only requires that the quote is in such a prompt. It does not prove the quote names that step. It applies at the playback, whether or not questions were asked.
+- **Matching is by lists.** An MCP tool whose name has none of the words above (for example `add_row` or `execute_sql`) gets through. So does a shell command that is not on the list (for example `make deploy`).
+- **A script run by an interpreter is not looked into.** `python3 some-script.py` or `node build.js` is not read. The hook does not see what the file does.
+- **After the playback, a shell command can still rewrite the files under `~/.clarify`.** That is where the cycle state lives.
 - **The hooks fail open.** If the script has an internal error, it lets the action through, so a bug never locks your session. The error is reported on your next prompt and by `doctor`.
 - **A go unlocks a category for the rest of the cycle, not one command.** After you approve a `push`, every push in the plan goes through until the cycle ends.
 
-Claude Code decides the rest. For example, a deny from a hook also holds in `bypassPermissions` mode (documented, see the table at the end).
+Claude Code decides the rest. A deny from a hook held in `bypassPermissions` mode in our run (see the table at the end).
 
 ## Where the data lives
 
-Everything is in `~/.clarify`: one folder per session, with the state, a ledger of your answers and a short log of gate failures. Nothing leaves your machine. Sessions untouched for 30 days are removed automatically.
+Everything is in `~/.clarify` (or the folder in `CLARIFY_HOME`). Nothing leaves your machine.
+
+- One folder per session, `sessions/<session id>/`, with `state.json`, `cycle-N.json` and `trace.tsv`.
+- `cycle-N.json` is the ledger of one cycle. It holds every prompt you sent during that cycle in full, plus the questions, your answers and the playbacks. Treat it as sensitive if your prompts are.
+- At the top level: `fail.log` (the last gate failures), `fail.seen` and `heartbeat`.
+- Session folders not touched for 30 days are removed when a new cycle starts, not continuously.
 
 To delete it all: `rm -r ~/.clarify`.
 
-To use another folder, set `CLARIFY_HOME`.
-
 ## Commands
 
-You rarely need these. The agent runs most of them for you, and the hooks give it the exact lines.
+You rarely need these. The agent runs them, and the hooks give it the exact lines.
 
 ```sh
-bash <plugin folder>/scripts/clarify doctor          # checks bash, jq, the data folder, the hooks, recent failures
-bash <plugin folder>/scripts/clarify status          # where the cycle stands
-bash <plugin folder>/scripts/clarify export          # the last playback as Markdown
-bash <plugin folder>/scripts/clarify protocol        # the full instructions the agent gets
+bash <script> doctor                      # checks bash, jq, the data folder, the hooks, recent failures
+bash <script> status --session <id>       # where the cycle stands
+bash <script> export --session <id>       # the last playback as Markdown
+bash <script> protocol --session <id>     # the full instructions the agent gets
 ```
 
-`doctor` needs no session. If something seems wrong, run it first.
+`doctor` needs no session. The other three need `--session <id>` from a terminal; inside Claude Code the session id comes from the environment.
+
+`<script>` is the plugin's `scripts/clarify`. The hook prints its path in the instructions it gives the agent. For a marketplace install it lies under Claude Code's plugin cache. The simple route: ask the agent to run `clarify doctor`.
 
 ## Requirements
 
