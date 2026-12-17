@@ -64,6 +64,28 @@ test_scaffold_sections_are_in_order() {
   eq "$(grep -o '^# ==== [a-z: ]*' "$CLARIFY_SH" | tr '\n' '|')" "# ==== tables|# ==== store|# ==== machine|# ==== render|# ==== adapter: claude code|# ==== end adapter|# ==== commands|"
 }
 
+# ---- classify -----------------------------------------------------------------
+
+test_classify_fixture_table() {
+  n=0
+  while IFS=$'\t' read -r trig mode flags rel reask prompt; do
+    case $trig in \#*|'') continue ;; esac
+    n=$((n + 1)); got=$(printf '%b' "$prompt" | clarify classify)
+    eq "$(jq -r 'if .trigger then "yes" else "no" end' <<<"$got")" "$trig" "trigger of [$prompt]"
+    eq "$(jq -r 'if .release then "yes" else "no" end' <<<"$got")" "$rel" "release of [$prompt]"
+    eq "$(jq -r 'if .reask then "yes" else "no" end' <<<"$got")" "$reask" "reask of [$prompt]"
+    [ "$trig" = yes ] || continue
+    eq "$(jq -r '.mode' <<<"$got")" "$mode" "mode of [$prompt]"
+    eq "$(jq -r '[.flags | to_entries[] | select(.value) | .key] | join(",") | if . == "" then "-" else . end' <<<"$got")" "$flags" "flags of [$prompt]"
+  done <"$HERE/fixtures/prompts.tsv"
+  is test "$n" -ge 60
+}
+test_classify_long_prompt_and_empty_prompt() {
+  long=$(head -c 50000 /dev/zero | tr '\0' 'x')
+  eq "$(printf '%s\nask me questions to clarify' "$long" | clarify classify | jq -r .trigger)" true "50,000 characters then the phrase"
+  eq "$(printf '' | clarify classify | jq -c '[.trigger, .release, .reask]')" "[false,false,false]" "empty prompt"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 ran=0

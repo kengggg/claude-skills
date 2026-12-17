@@ -6,6 +6,35 @@ set -u
 
 # ==== tables
 
+IFS= read -r -d '' T_CLASSIFY <<'JQ' || true
+# clarify phrase table.  input: the owner's raw prompt (a string).
+# output: {trigger, reask, mode, flags:{advance_go, more, teach}, release}
+# Uses only jq 1.6 functions. No match offsets (their unit differs for non-ASCII text across jq builds):
+# negation is an optional named group in front of the core phrase.
+def strip: gsub("```[\\s\\S]*?```"; " ") | gsub("`[^`\\n]*`"; " ");
+# "stop" negates only when it stands directly before the phrase ("stop ask me ..."), so "stop and ask me ..." still triggers.
+def negators: "don'?t|do\\s+not|no\\s+need\\s+to|never|without";
+# No word boundary before "ask" or "interview": a stray non-ASCII character typed directly before the phrase must not stop it.
+def core: "ask\\s+me\\b[^.!?,;\\n]{0,40}?(?:quest\\w*|qeust\\w*|\\bto\\s+cla\\w*|clarif\\w*|step\\s+by\\s+step|one\\s+by\\s+one)|interview\\s+me\\b";
+def phrase: "(?<neg>\\b(?:(?:" + negators + ")\\s+(?:\\w+\\s+){0,2}|stop\\s+))?(?:" + core + ")";
+def reask2: "\\b(?:list|show|repeat|give\\s+me)\\b[^.!?\\n]{0,25}\\bquestions?\\s+again";
+strip as $t
+| {
+    trigger: ([ $t | match(phrase; "gi") | (.captures[] | select(.name == "neg") | .string) ] | any(. == null)),
+    reask: ($t | test("ask\\s+me\\s+(?:the\\s+)?questions?\\s+again|" + reask2; "i")),
+    mode: (if ($t | test("interview\\s+me\\b|one\\s+by\\s+one|step\\s+by\\s+step"; "i")) then "interview" else "gate" end),
+    flags: {
+      advance_go: ($t | test("or\\s+proceed|proceed\\s+if|go\\s+ahead\\s+if|if\\s+not,?\\s+(?:please\\s+)?proceed|without\\s+waiting"; "i")),
+      more: ($t | test("ask\\s+me\\s+more\\b"; "i")),
+      teach: ($t | test("\\bhints?\\b|i'?m\\s+new\\b|zero\\s+knowledge|not\\s+an?\\s+\\w+\\s+person|educate\\s+me"; "i"))
+    },
+    release: ($t | test("\\bclarify\\s+off\\b|\\bskip\\s+the\\s+questions\\b|\\bstop\\s+asking\\b"; "i"))
+  }
+JQ
+
+# Reads a prompt on stdin, prints the classification as one JSON object.
+classify_prompt() { jq -Rs "$T_CLASSIFY"; }
+
 # ==== store
 
 # ==== machine
@@ -20,6 +49,7 @@ set -u
 
 usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
+  echo "commands: classify" >&2
 }
 
 main() {
@@ -30,6 +60,8 @@ main() {
     hook)
       # Hooks fail open: an unknown hook does nothing and says nothing.
       return 0 ;;
+    classify)
+      classify_prompt ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
       usage
