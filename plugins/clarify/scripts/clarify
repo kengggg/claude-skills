@@ -1,0 +1,1699 @@
+#!/usr/bin/env bash
+# clarify: makes the agent ask before it acts. One script, run by the hooks
+# and by the agent. Needs bash 3.2 or later and jq.
+
+set -u
+
+CLARIFY_HOME=${CLARIFY_HOME:-$HOME/.clarify}
+# The path this script was started with, made absolute without resolving links.
+case $0 in /*) SELF=$0 ;; *) SELF=$PWD/$0 ;; esac
+PROTOCOL=${SELF%/*}/../protocol.md
+
+# ==== tables
+
+IFS= read -r -d '' T_CLASSIFY <<'JQ' || true
+# clarify phrase table.  input: the owner's raw prompt (a string).
+# output: {trigger, reask, mode, flags:{advance_go, more, teach}, release}
+# Uses only jq 1.6 functions. No match offsets (their unit differs for non-ASCII text across jq builds):
+# negation is an optional named group in front of the core phrase.
+def strip: gsub("```[\\s\\S]*?```"; " ") | gsub("`[^`\\n]*`"; " ");
+# "stop" negates only when it stands directly before the phrase ("stop ask me ..."), so "stop and ask me ..." still triggers.
+def negators: "don'?t|do\\s+not|no\\s+need\\s+to|never|without";
+# No word boundary before "ask" or "interview": a stray non-ASCII character typed directly before the phrase must not stop it.
+def core: "ask\\s+me\\b[^.!?,;\\n]{0,40}?(?:quest\\w*|qeust\\w*|\\bto\\s+cla\\w*|clarif\\w*|step\\s+by\\s+step|one\\s+by\\s+one)|interview\\s+me\\b";
+def phrase: "(?<neg>\\b(?:(?:" + negators + ")\\s+(?:\\w+\\s+){0,2}|stop\\s+))?(?:" + core + ")";
+def reask2: "\\b(?:list|show|repeat|give\\s+me)\\b[^.!?\\n]{0,25}\\bquestions?\\s+again";
+strip as $t
+| {
+    trigger: ([ $t | match(phrase; "gi") | (.captures[] | select(.name == "neg") | .string) ] | any(. == null)),
+    reask: ($t | test("ask\\s+me\\s+(?:the\\s+)?questions?\\s+again|" + reask2; "i")),
+    mode: (if ($t | test("interview\\s+me\\b|one\\s+by\\s+one|step\\s+by\\s+step"; "i")) then "interview" else "gate" end),
+    flags: {
+      advance_go: ($t | test("or\\s+proceed|proceed\\s+if|go\\s+ahead\\s+if|if\\s+not,?\\s+(?:please\\s+)?proceed|without\\s+waiting"; "i")),
+      more: ($t | test("ask\\s+me\\s+more\\b"; "i")),
+      teach: ($t | test("\\bhints?\\b|i'?m\\s+new\\b|zero\\s+knowledge|not\\s+an?\\s+\\w+\\s+person|educate\\s+me"; "i"))
+    },
+    release: ($t | test("\\bclarify\\s+off\\b|\\bskip\\s+the\\s+questions\\b|\\bstop\\s+asking\\b"; "i"))
+  }
+JQ
+
+# Reads a prompt on stdin, prints the classification as one JSON object.
+classify_prompt() { jq -Rs "$T_CLASSIFY"; }
+
+IFS= read -r -d '' T_TOOLCLASS <<'JQ' || true
+# clarify tool table.  input: one normalised action (the hook adapter builds it from the tool call):
+#   {kind:"shell", command, cwd, root}  |  {kind:"file", path, cwd, root}  |  {kind:"mcp", name}  |  {kind:"other"}
+# args: $tmpdir (TMPDIR or ""), $home (HOME or "").
+# output: {class:"none"|"change"|"high", categories:[...]}   categories only when class is "high".
+# The category "self" (the script's own hook entry) is not one of the twelve a playback can declare.
+# A deny-list guardrail, not a sandbox. Uses only jq 1.6 functions.
+def temp: "(?:/tmp/|/private/tmp/|/var/folders/|/private/var/folders/)";
+def seg: "[^\\n;&|]*";
+# A temp path as one argument; "harmless" is a redirect that writes nothing; a command that changes files is
+# "nothing" only when every target is under temp: all arguments, at least one (all_temp), or the last one (last_temp).
+def tdir: "(?:" + temp + "|\\$\\{?TMPDIR\\}?/)";
+def tpath: "(?:\"" + tdir + "[^\"\\n]*\"|'" + temp + "[^'\\n]*'|" + tdir + "[^\\s;&|\"']*)";
+def harmless: "(?:[0-9]?>{1,2}\\s*/dev/null|[0-9]?>&[0-9])";
+def cmd_end: "(?=$|[;&|\\n)])";
+def all_temp: "(?:\\s*(?:-[^\\s;&|]*|" + harmless + "))*\\s*" + tpath + "(?:\\s*(?:-[^\\s;&|]*|" + tpath + "|" + harmless + "))*\\s*" + cmd_end;
+def last_temp: "(?:" + seg + "\\s)?" + tpath + "\\s*(?:" + harmless + "\\s*)*" + cmd_end;
+def cs: "(?:^\\s*|[;&|(){}`]\\s*|\\n\\s*|\\b(?:sudo|env|time|nohup|xargs|exec|then|do|else|eval|command|builtin)\\s+(?:-\\S+\\s+)*|-c\\s+[\"']\\s*)(?:\\w+=\\S*\\s+)*(?:[^\\s;&|\"']*/)?";
+def git: cs + "git\\s+(?:-C\\s+\\S+\\s+|-c\\s+\\S+\\s+|--no-pager\\s+)*";
+# An allow-list, because a deny-list cannot follow bash from line to line: one heredoc body is left unjudged, only with a quoted
+# word, and only when the first line is `cat <<'W'` or `git commit|gh pr|issue|release ... "$(cat <<'W'` (no `)` in that body).
+def strip_heredocs: sub("^(?<pre>[ \\t]*cat[ \\t]+)<<(?<q>['\\\"])(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?<rest>[^\\n\\\"'`|\\\\$<(#]*)\\n(?:(?!\\k<w>)[^\\n]*\\n)*?\\k<w>(?=\\n|$)"; "\(.pre) \(.rest)") | sub("^(?<pre>[ \\t]*(?:git[ \\t]+commit|gh[ \\t]+(?:pr|issue|release)[ \\t]+(?:create|edit|comment))[ \\t][^\\n\\\"'`\\\\<(#$;&|]*\\\"\\$\\(cat[ \\t]+)<<(?<q>['\\\"])(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?<rest>[ \\t]*)\\n(?:(?!\\k<w>)[^\\n)]*\\n)*?\\k<w>(?=\\n|$)"; "\(.pre) \(.rest)");
+def strip_quotes: gsub("'[^']*'"; "''") | gsub("\"(?:[^\"\\\\]|\\\\.)*\""; "\"\"");
+def high_table: [
+  {cat:"history", re:(git + "push\\b" + seg + "\\s(?:--force(?:-with-lease)?\\b|-f\\b|\\+\\S)")},
+  {cat:"history", re:(git + "(?:rebase|filter-branch|filter-repo)\\b")},
+  {cat:"history", re:(git + "reset\\s+" + seg + "--hard\\b")},
+  {cat:"push",    re:(git + "push\\b")},
+  {cat:"merge",   re:(git + "merge\\b(?!\\s+--abort)")},
+  {cat:"merge",   re:(cs + "gh\\s+pr\\s+merge\\b")},
+  {cat:"release", re:(cs + "gh\\s+release\\s+(?:create|edit|delete|upload)\\b")},
+  {cat:"release", re:(cs + "(?:npm|pnpm|yarn|bun)\\s+publish\\b")},
+  {cat:"release", re:(cs + "(?:cargo\\s+publish|twine\\s+upload|gem\\s+push)\\b")},
+  {cat:"deploy",  re:(cs + "wrangler\\s+(?:deploy|publish|pages\\s+deploy|rollback)\\b")},
+  {cat:"deploy",  re:(cs + "kubectl\\s+(?:apply|delete|rollout|scale|patch|replace|set)\\b")},
+  {cat:"deploy",  re:(cs + "helm\\s+(?:install|upgrade|uninstall|rollback)\\b")},
+  {cat:"deploy",  re:(cs + "terraform\\s+(?:apply|destroy)\\b")},
+  {cat:"deploy",  re:(cs + "(?:vercel|netlify|fly|flyctl|firebase|serverless|sls)\\s+" + seg + "(?:\\bdeploy\\b|--prod\\b)")},
+  {cat:"deploy",  re:(cs + "docker\\s+(?:compose\\s+)?push\\b")},
+  {cat:"deploy",  re:(cs + "gcloud\\s+" + seg + "\\bdeploy\\b")},
+  {cat:"delete",  re:(cs + "rm\\s+(?!" + all_temp + ")(?=" + seg + "(?<=\\s)(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=\\s|$|[;&|)]))")},
+  {cat:"delete",  re:(git + "clean\\s+" + seg + "-[a-zA-Z]*f")},
+  {cat:"delete",  re:"(?i)\\b(?:drop|truncate)\\s+(?:table|database|schema)\\b"},
+  {cat:"delete",  re:(cs + "dropdb\\b")},
+  {cat:"remote",  re:(cs + "(?:ssh|scp|sftp|rsync)\\s")},
+  {cat:"migrate", re:(cs + "(?:alembic\\s+(?:upgrade|downgrade)|prisma\\s+migrate\\s+(?:deploy|dev|reset)|(?:rails|rake)\\s+db:migrate|flyway\\s+migrate|dbmate\\s+(?:up|migrate)|knex\\s+migrate:)")},
+  {cat:"migrate", re:(cs + "(?:python3?|uv\\s+run)\\s+\\S*manage\\.py\\s+migrate\\b")},
+  {cat:"send",    re:(cs + "gh\\s+(?:pr|issue)\\s+(?:create|comment|close|reopen|edit|review|ready)\\b")},
+  {cat:"send",    re:(cs + "gh\\s+api\\b" + seg + "(?:-X|--method)\\s*(?:POST|PUT|PATCH|DELETE)\\b")},
+  {cat:"send",    re:(cs + "curl\\b" + seg + "(?:(?:-X|--request)\\s*(?:POST|PUT|PATCH|DELETE)\\b|\\s(?:-d|--data(?:-\\w+)?|-F|--form(?:-string)?|-T|--upload-file)\\b)")},
+  {cat:"send",    re:(cs + "(?:mail|sendmail|mutt)\\s")},
+  {cat:"access",  re:(cs + "gh\\s+secret\\s+(?:set|delete|remove)\\b")},
+  {cat:"access",  re:(cs + "gh\\s+auth\\s+(?:login|logout|refresh|setup-git)\\b")},
+  {cat:"access",  re:(cs + "(?:aws|gcloud)\\s+iam\\b")},
+  {cat:"self",    re:(cs + "(?:(?:ba|z|da|k)?sh\\s+(?:-[^\\s;&|]*\\s+)*)?[\"']?(?:[^\\s;&|\"']*/)?clarify[\"']?\\s+hook\\s+(?:prompt|tool|stop)\\b")}
+];
+def change_table: [
+  (git + "(?:add|commit|checkout|switch|restore|reset|cherry-pick|revert|apply|am|mv|rm|init|clone|pull)\\b"),
+  (git + "stash\\b(?!\\s+(?:list|show)\\b)"),
+  (git + "tag\\s+(?!-l\\b|--list\\b)\\S"),
+  (git + "branch\\s+(?:-[dDmMcC]\\b|--delete\\b|--move\\b|--copy\\b|(?!-)\\S)"),
+  (git + "remote\\s+(?:add|remove|rm|rename|set-url)\\b"),
+  (git + "worktree\\s+(?:add|remove|move|prune)\\b"),
+  (git + "submodule\\s+(?:add|update|init|deinit)\\b"),
+  (git + "config\\s+(?!--get\\b|--get-all\\b|--list\\b|-l\\b)\\S"),
+  (cs + "(?:rm|mv|mkdir|rmdir|touch|truncate|tee|dd|patch)(?:\\s+(?!" + all_temp + ")|" + cmd_end + ")"),
+  (cs + "(?:cp|ln|install|chmod|chown)\\s+(?!" + last_temp + ")"),
+  (cs + "sed\\b" + seg + "(?:\\s-[nEr]*i[nEr]*(?:\\.\\w+)?(?=\\s|$|')|--in-place)"),
+  (cs + "perl\\b" + seg + "\\s-[pnle0]*i[pnle0]*(?:\\.\\w+)?(?=\\s|$|')"),
+  (cs + "(?:npm|pnpm|yarn|bun)\\s+(?:install|i|add|remove|uninstall|update|upgrade|ci|link)\\b"),
+  (cs + "(?:pip3?|uv)\\s+(?:pip\\s+)?(?:install|uninstall|sync|add|remove)\\b"),
+  (cs + "brew\\s+(?:install|uninstall|upgrade|reinstall)\\b"),
+  (cs + "(?:apt|apt-get|dnf|yum)\\s+(?:install|remove|upgrade)\\b"),
+  (cs + "cargo\\s+(?:install|add|remove)\\b"),
+  (cs + "go\\s+(?:install|get|mod\\s+tidy)\\b"),
+  (cs + "gem\\s+install\\b"),
+  (cs + "docker\\s+(?:run|build|rm|rmi|stop|start|restart|kill|exec|pull|compose\\s+(?:up|down|build|rm|restart|stop|start|run|exec|pull))\\b"),
+  (cs + "gh\\s+(?:repo\\s+(?:create|delete|fork|rename|sync|clone|edit)|workflow\\s+(?:run|enable|disable)|run\\s+(?:rerun|cancel|delete)|label\\s+(?:create|delete|edit)|gist\\s+(?:create|delete|edit))\\b")
+];
+def redirect: "(?<![0-9&<>|=-])>{1,2}(?![&>])\\s*(?!/dev/null|" + temp + "|\"?\\$\\{?TMPDIR)\\S";
+# As for a file: a path inside the working directory is not a temp path, even when that directory lies under temp.
+def bash_class:
+  [(.cwd // ""), (.root // "")] as $dirs
+  | (.command // "") | strip_heredocs
+  | reduce ($dirs[] | select(length > 1)) as $d (.; split($d) | join("/workdir"))
+  | gsub(temp + "(?=(?:[^\\s;&|\"']*/)?\\.\\.(?:[/\\s\"';&|)]|$))"; "/dotdot/") as $c
+  | [ high_table[] | select(. as $r | $c | test($r.re)) | .cat ] | unique as $cats
+  | if ($cats | length) > 0 then {class:"high", categories:$cats}
+    elif any(change_table[]; . as $r | $c | test($r)) or ($c | strip_quotes | test(redirect))
+    then {class:"change", categories:[]}
+    else {class:"none", categories:[]} end;
+def traversal: test("(^|/)\\.\\.(/|$)");
+def is_temp: test("^" + temp) or ($tmpdir != "" and startswith($tmpdir));
+# Order matters: a path inside the working directory is a change even when that directory lies under temp
+# (a project checked out under /tmp must not slip through the scratch-file exemption).
+def file_class:
+  (.path // "") as $p | [(.cwd // ""), (.root // "")] as $dirs
+  | if ($p | traversal) then {class:"high", categories:["outside"]}
+    elif any($dirs[]; . as $d | $d != "" and ($p | startswith($d + "/"))) then {class:"change", categories:[]}
+    elif ($p | is_temp) then {class:"none", categories:[]}
+    elif ($p | startswith("/") | not) or ($home != "" and (($p | startswith($home + "/.claude/projects/")) or ($p | startswith($home + "/.claude/plans/"))))
+    then {class:"change", categories:[]}
+    else {class:"high", categories:["outside"]} end;
+def mcp_class:
+  ((.name // "") | split("__") | last | gsub("(?<a>[a-z0-9])(?<b>[A-Z])"; "\(.a)_\(.b)") | ascii_downcase | [splits("[_-]+")]) as $tok
+  | ([ (if any($tok[]; IN("send","reply","forward","publish","share","post","comment")) then "send" else empty end),
+       (if any($tok[]; IN("delete","trash","remove")) then "delete" else empty end),
+       (if any($tok[]; IN("merge")) then "merge" else empty end) ]) as $cats
+  | if ($cats | length) > 0 then {class:"high", categories:$cats}
+    elif ($tok[0] // "") | IN("get","list","read","search","fetch","find","describe","show","query","count","check","view","download","lookup","status","preview","validate","diff") then {class:"none", categories:[]}
+    elif any($tok[]; IN("create","update","write","edit","upload","insert","append","clear","label","unlabel","apply","move","copy","rename","batch","add","set","put","patch","execute","exec","run","save","import","sync","archive","mark","modify","replace","submit","start","stop","cancel","approve","assign","invite","grant","revoke")) then {class:"change", categories:[]}
+    else {class:"none", categories:[]} end;
+if .kind == "shell" then bash_class
+elif .kind == "file" then file_class
+elif .kind == "mcp" then mcp_class
+else {class:"none", categories:[]} end
+JQ
+
+# T_TOOLCLASS as a jq function, for a program that classifies an action among other work.
+J_TOOLCLASS="def toolclass: (
+$T_TOOLCLASS);"
+
+IFS= read -r -d '' J_SELF <<'JQ' || true
+# Whether a shell command (the input, a string) is one of this script's own commands, which the
+# gate allows in every state. $self: this script's path as it was started.
+# The command holds no NUL. With one quoted heredoc removed (its operator <<'WORD' or <<"WORD" on
+# the first line, its body up to the first line that is exactly WORD, nothing but white space after
+# that line; the shell never expands that body, so it may hold anything), the rest is:
+#   - free of "$(" and backticks;
+#   - bash "<self>" <command> ..., "<self>" <command> ..., or the same with <self> unquoted, from the start;
+#   - with quoted strings emptied and one " 2>&1" removed: none of ; & | < > ( ) # \ and no line break,
+#     and no quote left open;
+#   - no "$" at all, quoted or not: an expansion such as ${x:-...} can run across lines and hide
+#     the heredoc operator from the shell.
+def cmds: ["ask", "answer", "none", "playback", "go", "drop", "show", "status", "export", "protocol", "doctor"];
+# One pass from left to right, as the shell reads it: a quoted heredoc operator becomes f applied to
+# its word; a quoted string ('..' or "..") and a backslash escape become "_".
+def tokens(f):
+  gsub("(?<h><<[ \\t]*(?<q>['\"])(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?=[ \\t]|$))|(?<x>'[^']*'|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S])";
+    if .h != null then (.w | f) else "_" end);
+def after($p): if . != null and startswith($p) then .[($p | length):] else null end;
+def spaced: if . != null and test("^[ \\t]") then sub("^[ \\t]+"; "") else null end;
+# bash and this script's path, or the path alone (unquoted only when it needs no quotes), then a known command.
+def head_ok:
+  (if test("^bash[ \\t]") then sub("^bash[ \\t]+"; "") else . end)
+  | (after("\"" + $self + "\"") // (if $self | test("^[A-Za-z0-9_./+@%,:=-]+$") then after($self) else null end))
+  | spaced
+  | . as $rest
+  | $rest != null and any(cmds[]; . as $c | $rest | after($c) | . != null and (. == "" or test("^[ \\t]")));
+. as $cmd
+| split("\n") as $lines
+| (($lines[0] // "") | tokens("\u0000" + . + "\u0000") | split("\u0000")) as $p
+| (if ($p | length) == 3 then
+     $lines[1:] as $body
+     | ([range(0; $body | length) | select($body[.] == $p[1])] | first) as $term
+     | if $term != null and all($body[$term + 1:][]; test("^[ \\t]*$"))
+       then {head: $lines[0], rest: ($p[0] + $p[2])} else null end
+   else null end) as $doc
+| ($doc // {head: $cmd, rest: ($cmd | tokens("<"))}) as $x
+| ($self | test("[\"$`\\\\\n]") | not)
+  and ($cmd | any(explode[]; . == 0) | not)
+  and ($x.head | contains("$(") or contains("`") | not)
+  and ($x.head | contains("$") | not)
+  and ($x.head | sub("^[ \\t]+"; "") | head_ok)
+  and ($x.rest | sub(" 2>&1(?=[ \\t]|$)"; "") | test("[;&|<>()#\\\\'\"\\n]") | not)
+JQ
+
+IFS= read -r -d '' J_GATE <<'JQ' || true
+# The facts the gate decides on, in one pass. input: the state. $a: the action (slurped); its root
+# is the state's root. Runs after J_TOOLCLASS ($tmpdir and $home as there). Prints the state, the
+# turn, the class, the categories joined by ", ", whether every category is unlocked and whether
+# one is "self" (true or false), joined by US.
+. as $s
+| ($a[0] | if has("root") then .root = ($s.root // "") else . end | toolclass) as $t
+| [$s.state, ($s.turn | tostring), $t.class, ($t.categories | join(", ")),
+   (all($t.categories[]; . as $c | any($s.unlocked[]; . == $c)) | tostring),
+   (any($t.categories[]; . == "self") | tostring)]
+| join("\u001f")
+JQ
+
+# The gate's answers. In the high-risk reasons, %s is the action's categories, joined by ", ".
+# A deny reason ends with the line MSG_CMD_LINE, so the agent knows how to run the commands it names.
+MSG_TOOL_ARMED="clarify: the clarify gate is closed until the playback. Ask the owner (clarify ask), or declare that nothing needs asking (clarify none) and play back (clarify playback)."
+MSG_TOOL_ASKED="clarify: the owner has not answered yet. Nothing may change; end the turn with the question block (clarify show)."
+MSG_TOOL_ANSWERING="clarify: the answers are not played back yet. Record them (clarify answer), then ask again or play back (clarify playback); nothing may change before the playback."
+MSG_TOOL_WAITING="clarify: high-risk action (%s) that the owner has not confirmed. Stop before this step and ask for a go; after the owner approves, run clarify go."
+MSG_TOOL_OPEN="clarify: high-risk action (%s) that the playback did not declare. Play back again with this step declared (clarify playback)."
+MSG_TOOL_SELF="clarify: the hook entry is called by Claude Code only. Use the clarify commands (ask, answer, none, playback, go, drop, show, status)."
+MSG_TOOL_OWN="clarify: its own command"
+# The line under a deny reason and under MSG_STOP_OPEN: this script's path, then the session id.
+MSG_CMD_LINE='Run each clarify command as: bash "%s" <command> --session %s'
+
+# The turn-end refusals. None may hold "No such file" or "can't open": Claude Code reads such a stderr as a missing script.
+# A refusal for a missing block carries the stored block after MSG_STOP_BLOCK and a blank line. When the block
+# holds one of those two phrases, or is longer than STOP_BLOCK_MAX characters, the refusal ends with
+# MSG_STOP_SHOW, a blank line and the command that prints the block (MSG_SHOW_LINE: this script's path, the session id).
+MSG_STOP_OPEN="clarify: the turn cannot end yet. Ask (clarify ask), or declare none (clarify none) and play back (clarify playback)."
+MSG_STOP_ASKED="clarify: your last message must contain the question block unchanged."
+MSG_STOP_PLAYBACK="clarify: your last message must contain the playback block unchanged."
+MSG_STOP_BLOCK="End your message with exactly these lines, as plain text:"
+MSG_STOP_SHOW="Run this command and end your message with its output, unchanged, as plain text:"
+MSG_SHOW_LINE='bash "%s" show --session %s'
+STOP_BLOCK_MAX=8000
+
+IFS= read -r -d '' T_SECTIONS <<'JQ' || true
+# protocol.md, cut into its sections and filled in.
+# input: none. $proto: the text of protocol.md. $names: section names, space separated.
+# The other variables fill the placeholders.
+# A section starts after its line "<!-- section: <name> -->" and runs to the next one.
+def sections:
+  reduce (split("\n")[]) as $l ({cur: null, out: {}};
+    if ($l | startswith("<!-- section: ")) and ($l | endswith(" -->")) then
+      .cur = ($l | ltrimstr("<!-- section: ") | rtrimstr(" -->")) | .out[.cur] = []
+    elif .cur == null then .
+    else .out[.cur] += [$l] end)
+  | .out | map_values(until(length == 0 or .[-1] != ""; .[:-1]) | join("\n"));
+# Fills each {{NAME}} that has a non-empty value in $v, in one pass, so a value
+# put in is never searched again. A placeholder without a value stays as written.
+def fill($v):
+  split("{{") as $parts
+  | $parts[0] + ([$parts[1:][] | . as $p
+      | ([$v | to_entries[] | . as $e | select($e.value != "" and ($p | startswith($e.key + "}}")))] | first) as $e
+      | if $e then $e.value + ($p | ltrimstr($e.key + "}}")) else "{{" + $p end] | add // "");
+($proto | sections) as $s
+| [$names | split(" ")[] | select(. != "")
+   | $s[.] // ("clarify: unknown section '" + . + "'\n" | halt_error(1))]
+| join("\n\n")
+| fill({CMD: $CMD, SID: $SID, CYCLE: $CYCLE, OPEN: $OPEN, STEPS: $STEPS, BLOCK: $BLOCK, COUNT: $COUNT, LAST: $LAST})
+JQ
+
+# The text injected for an owner's prompt. input: none. $lead: the failure notice,
+# or empty. $text: the text of the prompt table's row, or empty.
+IFS= read -r -d '' J_INJECT <<'JQ' || true
+# The two texts, joined by a blank line when both are there.
+def inject: [$lead, $text] | map(select(. != "")) | join("\n\n");
+# Keeps the text within $n characters: drops lines from the end and says so.
+def cap($n):
+  if length <= $n then .
+  else "(cut: run the protocol command for the rest)" as $c
+    | reduce split("\n")[] as $l ({out: "", full: false};
+        if .full then .
+        elif (.out | length) + ($l | length) + 1 + ($c | length) <= $n then .out += $l + "\n"
+        else .full = true end)
+    | .out + $c
+  end;
+JQ
+# The most characters the hook injects (the limit is 10,000; the tests hold it to this).
+INJECT_CAP=9500
+
+IFS= read -r -d '' T_CHECKS <<'JQ' || true
+# Shared text checks. Uses only jq 1.6 functions.
+# norm: trim, and collapse every run of white space (line breaks included) to one space.
+def norm: gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+# lines: the non-empty lines of a text, each trimmed with runs of spaces and tabs collapsed.
+def lines: [ splits("\\r?\\n") | gsub("[ \\t]+"; " ") | sub("^ "; "") | sub(" $"; "") | select(. != "") ];
+# contains_block($block; $message): every non-empty line of $block is found inside a line of $message,
+# on strictly later lines each time. Text around or between the lines is allowed.
+def contains_block($block; $message):
+  ($message | lines) as $m
+  | reduce ($block | lines)[] as $b ({at: 0, ok: true};
+      if .ok | not then .
+      else (.at as $from | [ range($from; $m | length) | select($m[.] | contains($b)) ] | first) as $hit
+        | if $hit == null then .ok = false else .at = $hit + 1 end
+      end)
+  | .ok;
+# quote_in($quote; $prompt): the quote is in the prompt word for word, ignoring only white-space differences.
+# A one-character quote counts only when it is the whole prompt.
+def quote_in($quote; $prompt):
+  ($quote | norm) as $q | ($prompt | norm) as $p
+  | ($q | length) > 0 and ($p | contains($q)) and (($q | length) >= 2 or $q == $p);
+# said_in($said; $prompt): the owner's words for an answer are in the prompt, ignoring only white-space differences.
+# One character is enough here: "a" is an ordinary answer, and recording an answer loosens nothing.
+def said_in($said; $prompt):
+  ($said | norm) as $q | ($prompt | norm) as $p
+  | ($q | length) > 0 and ($p | contains($q));
+JQ
+
+# Whether the owner's words in <quote file> are in <prompt file>, for words that
+# loosen the gate (go, drop). A step's named_quote meets quote_in inside T_PLAYBACK.
+quote_ok() { jq -en --rawfile q "$1" --rawfile p "$2" "$T_CHECKS"' quote_in($q; $p)' >/dev/null 2>&1; }   # <quote file> <prompt file>
+
+# The risk categories, in their fixed order. unlocked_by($steps): the categories of the
+# confirmed steps, in that order, each once. go_confirm: the owner's go confirms every
+# unconfirmed high-risk step of a list of steps.
+IFS= read -r -d '' J_RISK <<'JQ' || true
+def allcats: ["remote", "delete", "push", "merge", "history", "release", "deploy", "migrate", "send", "spend", "access", "outside"];
+def unlocked_by($steps): [allcats[] as $c | select(any($steps[] | select(.confirmed != null) | .categories[]; . == $c)) | $c];
+def go_confirm: map(if .risk == "high" and .confirmed == null then .confirmed = "go" else . end);
+JQ
+
+MSG_DAMAGED="clarify: the state of this session cannot be read. Run: clarify doctor"
+# The failure notice: how many failures, the newest as "<where>: <message>", this script's path.
+MSG_NOTICE='clarify: the gate was unavailable %s time(s) since your last message (last: %s). Run: bash "%s" doctor'
+
+IFS= read -r -d '' T_ASK <<'JQ' || true
+# A round of questions: checks the payload (the input) and makes the ledger's new questions list.
+# $l: the ledger (slurped). $from: the state ask runs in. $round: the round being asked (in
+# ASKED the current one, whose new questions are replaced). $answers: answers_this_reply.
+# $mode: gate or interview. $teach: the teach flag.
+# Prints {questions: <the new list>, new: <how many new questions>}, or the refusal
+# (one line, "clarify: ...") on stderr with status 1.
+def nonempty: type == "string" and test("\\S");
+def text_or_null: if nonempty then . else null end;
+def qerr($n; $need):
+  "question \($n): " as $p
+  | def teach: if $need and ((.explain | nonempty | not) or (.example | nonempty | not)) then $p + "explain and example are needed" else null end;
+    if type != "object" then $p + "must be an object"
+    elif (.text | nonempty | not) or (.text | test("\\?$") | not) then $p + "text must end with \"?\""
+    elif (.why | nonempty | not) then $p + "why is missing"
+    elif .open == true then teach
+    elif ((.options | type) != "array") or (.options | length) < 2 or (.options | length) > 4 then $p + "give 2 to 4 options, or open"
+    elif ([.options[] | if type == "object" then .key else null end]) != (["a", "b", "c", "d"][:(.options | length)]) then $p + "option keys must be a, b, c, d in order"
+    elif ([.options[] | .text | nonempty | not] | any) then $p + "every option needs text"
+    elif ([.options[] | select(.recommended == true)] | length) > 1 then $p + "mark one option recommended, not several"
+    elif ([.options[] | select(.recommended == true)] | length) == 0 and (.no_recommendation | nonempty | not) then $p + "mark one option recommended, or give no_recommendation"
+    elif ([.options[] | select(.recommended == true)] | length) == 1 and (.no_recommendation | nonempty) then $p + "mark one option recommended, or give no_recommendation"
+    else teach end;
+# Why question $n cannot be carried, or null. $q: the question in the ledger, or null.
+def carry_err($n; $q):
+  "question \($n) cannot be carried" as $p
+  | if $q == null then $p + " (there is no such question)"
+    elif $q.status != "open" and $q.status != "parked" then $p + " (it is \($q.status))"
+    elif $from == "ASKED" and $q.round == $round then $p + " (it is new in this round)"
+    else null end;
+# A question shown again in this round. $raise: whether shown goes up.
+def again($raise): .status = "open" | .last_round = $round | if $raise then .shown += 1 else . end;
+def refuse($m): "clarify: " + $m + "\n" | halt_error(1);
+. as $in
+| $l[0].questions as $old
+| ($in.carry // []) as $carry
+| ($from == "ASKED") as $replace
+# The owner asked back: their latest reply recorded no answer (rule 2).
+| ($from == "ANSWERING" and $answers == 0) as $askedback
+| if ($carry | type) != "array" or ([$carry[] | type != "number"] | any) then refuse("carry must be a list of question numbers")
+  else ([$carry[] as $n | carry_err($n; [$old[] | select(.n == $n)] | first)] | map(select(. != null)) | .[0]) as $e
+    | if $e != null then refuse($e) else . end
+  end
+# What is shown again, assumed or parked (in ASKED rules 2 and 3 were applied by the first ask of the turn).
+# When the owner asked back, no question's shown goes up, a carried one included.
+| [(if $replace then $old[] | select(.round != $round) else $old[] end)
+   | . as $q
+   | if any($carry[]; . == $q.n) then (if $replace and .last_round == $round then . else again($askedback | not) end)
+     elif .status != "open" or $from != "ANSWERING" then .
+     elif $askedback then again(false)
+     elif ([(.options // [])[] | select(.recommended)] | length) > 0 then .status = "assumed"
+     elif .shown < 2 then again(true)
+     else .status = "parked" end] as $kept
+| ([$kept[] | select(.last_round == $round)] | length) as $again
+| $in.questions as $new
+| ([$kept[].n] | max // 0) as $base
+| ($mode == "interview" or $teach) as $need
+# After a playback (WAITING, OPEN) a round needs new questions: 1 to 7, or in an Interview exactly 1.
+| ($from == "WAITING" or $from == "OPEN") as $fresh
+| (if $from == "ANSWERING" and ($new | length) == 0 and $again == 0 then "nothing to ask. Next: playback"
+   elif $mode == "interview" then
+     (if ($new | length) + $again != 1 or ($fresh and ($new | length) != 1) then "an Interview round takes exactly 1 question" else null end)
+   elif ($new | length) > 7 or (($new | length) + $again < 1) or ($fresh and ($new | length) == 0) then
+     "a Gate round takes 1 to 7 questions (not counting those shown again)"
+   else null end) as $count
+| ([range(0; $new | length) as $i | $new[$i] | qerr($base + $i + 1; $need)] | map(select(. != null)) | .[0]) as $bad
+| ($count // $bad) as $err
+| if $err != null then refuse($err)
+  else {new: ($new | length), questions: ($kept + [range(0; $new | length) as $i | $new[$i] | {
+      n: ($base + $i + 1), round: $round, last_round: $round, shown: 1, status: "open",
+      text: .text, why: .why, found: (.found | text_or_null), explain: (.explain | text_or_null), example: (.example | text_or_null),
+      open: (.open == true), combinable: (.combinable == true),
+      options: (if .open == true then null else [.options[] | {key: .key, text: .text, recommended: (.recommended == true)}] end),
+      no_recommendation: (.no_recommendation | text_or_null), said: null, reading: null}])}
+  end
+JQ
+
+IFS= read -r -d '' T_QBLOCK <<'JQ' || true
+# The question block of round $round. input: the ledger. $mode: gate or interview.
+# $open: true to show only the questions still open (the owner asked to see them again).
+def field($name; $v): if $v == null or $v == "" then empty else "   \($name): \($v)" end;
+def one($round):
+  "\(.n). \(.text)\(if .combinable then " (options can be combined)" else "" end)\(if .round < $round then " (asked before)" else "" end)",
+  field("Found"; .found),
+  field("In plain words"; .explain),
+  field("Example"; .example),
+  field("Why it matters"; .why),
+  ((.options // [])[] | "   (\(.key)) \(.text)\(if .recommended then "  [recommended]" else "" end)"),
+  field("No recommendation"; .no_recommendation),
+  (if .open then "   (answer in your own words)" else empty end);
+[.questions[] | select(.last_round == $round and (($open | not) or .status == "open"))] as $qs
+| (($qs | map(select(.round < $round)) | sort_by(.n)) + ($qs | map(select(.round >= $round)) | sort_by(.n))) as $ordered
+| ["Questions (clarify \(.cycle), round \($round))", ""]
+  + [$ordered[] | one($round)]
+  + ["", (if $mode == "interview"
+          then "Reply with a letter or your own words, or say \"not sure yet\". Ask back anything that is unclear."
+          else "Reply like: 1. a   2. a+c   3. your own words. Ask back anything that is unclear." end)]
+| join("\n")
+JQ
+
+IFS= read -r -d '' T_ANSWER <<'JQ' || true
+# The owner's answers (the input), recorded in the questions. Runs after T_CHECKS.
+# $l: the ledger (slurped). $after: the turn the open questions were last shown in (asked_turn):
+# the owner's words must be in a prompt of a later turn. $mode: gate or interview.
+# Prints {questions: <the new list>, count: <answers recorded>, numbers: "<n, n>", lines: [<lines to print>]}, or the
+# refusal (one line, "clarify: ...") on stderr with status 1. Nothing is recorded unless every answer passes.
+def nonempty: type == "string" and test("\\S");
+def refuse($m): "clarify: " + $m + "\n" | halt_error(1);
+def shape_err($p):
+  "answer \($p): " as $e
+  | if type != "object" then $e + "must be an object"
+    elif (.q | type) != "number" then $e + "q (the question number) is missing"
+    elif (.said | nonempty | not) then $e + "said (the owner's words) is missing"
+    elif .park == true and (.reading | nonempty) then $e + "give reading or park, not both"
+    elif .park != true and (.reading | nonempty | not) then $e + "reading is missing (or give park: true)"
+    else null end;
+def answered: [.[] | select(.status == "answered")] | length;
+$l[0] as $led
+| .answers as $a
+| [$led.prompts[] | select(.turn > $after) | .text] as $replies
+| (($led.prompts | last | .text) // "") as $latest
+| if ($a | length) == 0 then refuse("no answers given") else . end
+| ([range(0; $a | length) as $i | $a[$i] | shape_err($i + 1)] | map(select(. != null)) | .[0]) as $e
+| if $e != null then refuse($e) else . end
+# In order, so an answer sees the ones before it in the same call.
+| reduce $a[] as $x ({qs: $led.questions, lines: [], err: null};
+    if .err != null then .
+    elif ([$replies[] | said_in($x.said; .)] | any | not) then
+      .err = "those words are not in the owner's message. It starts: \"" + ($latest | .[:200] | gsub("\r\n|\r|\n"; " ")) + "\""
+    elif ([.qs[] | select(.n == $x.q and .status == "open")] | length) == 0 then .err = "question \($x.q) is not open"
+    elif $x.park == true then
+      .qs |= map(if .n == $x.q then .status = "parked" | .said = $x.said | .reading = null else . end)
+      | .lines += ["Parked \($x.q)"]
+    else
+      .qs |= map(if .n == $x.q then .status = "answered" | .said = $x.said | .reading = $x.reading else . end)
+      | .lines += ["Recorded \($x.q): \($x.reading)"]
+    end)
+| if .err != null then refuse(.err) else . end
+# An Interview prints the decisions so far each time an answer brings their number to a multiple of five.
+| if $mode == "interview" and (.qs | answered) != ($led.questions | answered) and (.qs | answered) % 5 == 0 then
+    .lines += ["", "Decisions so far (clarify \($led.cycle))"]
+      + [.qs | sort_by(.n)[] | select(.status == "answered") | "\(.n). \(.reading) (you said \"\(.said)\")"]
+  else . end
+| {questions: .qs, count: ($a | length), numbers: ([$a[].q | tostring] | join(", ")), lines: .lines}
+JQ
+
+IFS= read -r -d '' T_PLAYBACK <<'JQ' || true
+# A playback: checks the payload (the input), settles the questions still open and works
+# out the outcome. Runs after T_CHECKS and J_RISK. $l: the ledger (slurped). $s: the state (slurped).
+# Prints {questions: <the settled list>, playback: <the new playback>, state: "OPEN" or "WAITING",
+# unlocked: [..], waiting: "<n, n>"}, or the refusal (one line, "clarify: ...") on stderr with status 1.
+def nonempty: type == "string" and test("\\S");
+def lines_ok: type == "array" and all(.[]; nonempty);
+def refuse($m): "clarify: " + $m + "\n" | halt_error(1);
+def recommended: [(.options // [])[] | select(.recommended == true)] | length > 0;
+# Why question . cannot be settled, or null: no answer and no recommendation, and not yet shown twice.
+def unsettled($interview):
+  if (.status == "open" and (recommended | not) and .shown < 2) or ($interview and .status == "parked" and .shown < 2)
+  then "question \(.n) has no answer and no recommendation. Next: show it once more (clarify ask)" else null end;
+def settle: if .status != "open" then . elif recommended then .status = "assumed" else .status = "parked" end;
+# Why step $n (the input) is refused, or null. $advp: the owner prompts of this cycle that gave
+# an advance go, or [] when the cycle's advance_go flag is not set.
+def step_err($n; $advp):
+  "step \($n): " as $p
+  | if type != "object" then $p + "must be an object"
+    elif (.text | nonempty | not) then $p + "text is missing"
+    elif .risk != "low" and .risk != "high" then $p + "risk must be \"low\" or \"high\""
+    elif .risk == "low" then
+      if (.categories // []) != [] then $p + "a low-risk step cannot have categories"
+      elif .named_quote != null then $p + "a low-risk step cannot have a named_quote"
+      else null end
+    elif (.reason | nonempty | not) or (.categories | type) != "array" or (.categories | length) == 0 then
+      $p + "a high-risk step needs a reason and at least one category"
+    elif (.categories - allcats) != [] then $p + "unknown category " + ((.categories - allcats)[0] | tojson)
+    elif .named_quote == null then null
+    elif (.named_quote | type) == "string" and (.named_quote as $q | any($advp[]; quote_in($q; .))) then null
+    else $p + "those words are not in an owner message that gave an advance go" end;
+. as $in
+| $l[0] as $led
+| $s[0] as $st
+| if ($in | type) != "object" then refuse("the input is not valid JSON with \"understood\" and \"steps\"") else . end
+| if ($in.understood | type) != "array" or ($in.understood | length) == 0 then refuse("understood is empty")
+  elif ($in.understood | lines_ok | not) then refuse("understood must be a list of lines")
+  elif ($in.assumptions // [] | lines_ok | not) then refuse("assumptions must be a list of lines")
+  elif ($in.steps | type) != "array" or ($in.steps | length) == 0 then refuse("no steps")
+  else . end
+| if $st.more_pending == true then refuse("the owner asked for more questions. Next: ask at least one new question, or none with the reasons") else . end
+| ($led.questions | sort_by(.n)) as $qs
+| ([$qs[] | unsettled($st.mode == "interview")] | map(select(. != null)) | .[0]) as $e
+| if $e != null then refuse($e) else . end
+| (if $st.flags.advance_go == true then [$led.prompts[] | select(.advance_go == true) | .text] else [] end) as $advp
+| ([range(0; $in.steps | length) as $i | $in.steps[$i] | step_err($i + 1; $advp)] | map(select(. != null)) | .[0]) as $e
+| if $e != null then refuse($e) else . end
+| [range(0; $in.steps | length) as $i | $in.steps[$i] | . as $x | (.risk == "high") as $high | {
+    n: ($i + 1), text: .text, risk: .risk, reason: (if $high then .reason else null end),
+    categories: (if $high then [allcats[] as $c | select(any($x.categories[]; . == $c)) | $c] else [] end),
+    named_quote: (if $high then .named_quote else null end),
+    confirmed: (if $high and .named_quote != null then "named" else null end)}] as $steps
+| [$steps[] | select(.risk == "high" and .confirmed == null) | .n] as $wait
+| {questions: [$led.questions[] | settle],
+   playback: {turn: $st.turn, understood: $in.understood, assumptions: ($in.assumptions // []), steps: $steps, go: null},
+   state: (if $wait == [] then "OPEN" else "WAITING" end),
+   unlocked: unlocked_by($steps),
+   waiting: ($wait | map(tostring) | join(", "))}
+JQ
+
+IFS= read -r -d '' T_PBDEF <<'JQ' || true
+# The lines of the playback block of the latest playback, or of its Markdown export
+# ($export true: "## " headings, no Next line, a plan line is "<n>. <text>" plus
+# " (high risk: <reason>)"). Both read the same fields and share every line builder.
+# input: the ledger.
+def pb($export):
+  . as $led
+  | ($led.playbacks | last) as $p
+  | ($led.questions | sort_by(.n)) as $qs
+  | [$qs[] | select(.status == "answered") | "\(.n). \(.reading) (you said \"\(.said)\")"] as $decisions
+  | ([$p.assumptions[] | "- " + .]
+     + [$qs[] | select(.status == "assumed") | ([(.options // [])[] | select(.recommended == true)] | first) as $o
+        | "- Question \(.n) unanswered, took the recommended option: (\($o.key)) \($o.text)"]) as $assumed
+  | [$qs[] | select(.status == "parked") | "- \(.n). \(.text)"] as $undecided
+  | [$p.steps[] | select(.risk == "high") | .n] as $high
+  | [$p.steps[] | select(.risk == "high" and .confirmed == null) | .n] as $wait
+  | ($wait | map(tostring) | join(", ")) as $w
+  | def head($plain; $md): if $export then "## " + $md else $plain end;
+    [head("What I understood (clarify \($led.cycle))"; "What I understood")] + [$p.understood[] | "- " + .]
+    + ["", head("Decisions"; "Decisions")]
+    + (if $decisions != [] then $decisions
+       elif $led.none != [] then ["- none: no questions were needed (\($led.none | last | .reason))"]
+       else ["- none: no question was answered"] end)
+    + ["", head("Assumptions (not asked; say if wrong)"; "Assumptions")] + (if $assumed != [] then $assumed else ["- none"] end)
+    + (if $undecided != [] then ["", head("Undecided"; "Undecided")] + $undecided else [] end)
+    + ["", head("Plan"; "Plan")]
+    + [$p.steps[] | if $export then "\(.n). \(.text)" + (if .risk == "high" then " (high risk: \(.reason))" else "" end)
+       else "\(.n). \(.text)    " + (if .risk == "low" then "low"
+         else "HIGH: \(.reason)" + (if .confirmed == "named" then " (you named it: \"\(.named_quote)\")" else "" end) end) end]
+    + (if $export then []
+       else [""]
+         + (if $high == [] then ["Next: no step is high risk. I will carry out the plan now."]
+            elif $wait == [] then ["Next: every high-risk step was named in your advance go. I will carry out the plan now."]
+            else [(if $wait[0] > 1 then "Next: I will do the steps before step \($wait[0]) now. High-risk steps waiting for your go: \($w)."
+                   else "Next: nothing starts yet. High-risk steps waiting for your go: \($w)." end),
+                  "Reply \"go\" to approve them, or tell me what to change."] end)
+       end);
+JQ
+T_PBLOCK="$T_PBDEF"'
+pb(false) | join("\n")'
+T_EXPORT="$T_PBDEF"'
+pb(true) | join("\n")'
+
+# What to do next, for a state: the hint of a refusal for a command that is not valid there.
+state_hint() {   # <state>
+  case $1 in
+    ARMED) echo "ask, or none then playback" ;;
+    ASKED) echo "output the question block (clarify show) and end the turn" ;;
+    ANSWERING) echo "answer, then ask or playback" ;;
+    WAITING) echo "go with the owner's words, playback again, ask, or drop" ;;
+    OPEN) echo "carry out the plan; playback again to change it" ;;
+    *) echo "nothing: no clarify cycle is active" ;;
+  esac
+}
+
+# ==== store
+
+# A session id is 1 to 128 of A-Z a-z 0-9 . _ - and not "." or "..". The set is
+# spelled out (no ranges), so no locale can widen it.
+sid_ok() {
+  case $1 in
+    '' | . | .. | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+  esac
+  [ ${#1} -le 128 ]
+}
+
+# Sets SID and S, the session's directory (which exists only once a cycle has started).
+use_session() {   # <id>
+  sid_ok "$1" || { echo "clarify: bad session id" >&2; return 2; }
+  SID=$1
+  S=$CLARIFY_HOME/sessions/$1
+}
+
+# NOW: the time, taken once per run.
+stamp() { [ -n "${NOW:-}" ] || NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ); }
+
+# SCRATCH: a directory for this run, removed when the script exits.
+scratch() {
+  [ -z "${SCRATCH:-}" ] || return 0
+  SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/clarify.XXXXXX") || return 1
+  trap 'rm -rf "$SCRATCH"' EXIT
+}
+
+# Reports a jq run on store files that failed with <status>, and returns 2. A jq
+# program that does not compile (status 3) is this script's fault, not the files'.
+j_fail() {   # <status>
+  if [ "$1" -eq 3 ]; then echo "clarify: internal error (a jq program does not compile)" >&2
+  else echo "$MSG_DAMAGED" >&2; fi
+  return 2
+}
+
+# Runs jq on a store file. A missing, empty or unreadable file is reported as damaged.
+j_get() {   # <file> <jq args...>
+  local f=$1; shift
+  [ -s "$f" ] || { j_fail 2; return; }
+  jq "$@" "$f" 2>/dev/null || j_fail $?
+}
+
+# Rewrites a store file atomically: <file>.tmp.<pid>, then mv. With -n first the
+# filter runs on null and makes a new file; otherwise the file must exist and parse.
+j_put() {   # <file> [-n] <jq args...>
+  local f=$1 tmp=$1.tmp.$$ src=$1; shift
+  [ "${1:-}" != -n ] || src=
+  if [ -n "$src" ] && [ ! -s "$src" ]; then j_fail 2; return; fi
+  jq "$@" ${src:+"$src"} >"$tmp" 2>/dev/null || { j_fail $?; rm -f "$tmp"; return 2; }
+  mv -f "$tmp" "$f"
+}
+
+st_get() { j_get "$S/state.json" -r "$@"; }   # <jq filter> [jq args]
+st_put() { j_put "$S/state.json" "$@"; }       # [-n] <jq args...> <filter>
+
+# LED: the current ledger, cycle-<CYCLE>.json. CYCLE is read from the state once
+# per run, unless the machine has set it (a new cycle).
+led_file() {
+  [ -n "${CYCLE:-}" ] || CYCLE=$(st_get .cycle) || return 2
+  LED=$S/cycle-$CYCLE.json
+}
+led_get() { led_file && j_get "$LED" -r "$@"; }
+led_put() { led_file && j_put "$LED" "$@"; }
+
+# Takes the session's lock, a directory. Waits up to 3 s in 0.1 s steps. A lock
+# older than 10 s was left by a writer that died, and is taken over. A lock with
+# no time in it gets the time it was first seen.
+lock_take() {
+  local i=0 at now moved=$S/lock.stale.$$ was
+  until mkdir "$S/lock" 2>/dev/null; do
+    # Every pass counts, a takeover attempt included, so the wait always ends.
+    i=$((i + 1))
+    [ "$i" -le 30 ] || { echo "clarify: the session is busy (its lock is held)" >&2; return 2; }
+    now=$(date +%s); at=
+    [ -f "$S/lock/at" ] && read -r at <"$S/lock/at"
+    case $at in '' | *[!0123456789]*) at=$now; echo "$now" >"$S/lock/at" 2>/dev/null ;; esac
+    if [ $((now - at)) -gt 10 ]; then
+      # Moved away first: of several waiters, one rename succeeds. If the lock it
+      # moved is not the stale one (another waiter took over and locked in
+      # between), that lock goes back.
+      if mv "$S/lock" "$moved" 2>/dev/null; then
+        was=; [ -f "$moved/at" ] && read -r was <"$moved/at"
+        [ "$was" = "$at" ] || [ -e "$S/lock" ] || mv "$moved" "$S/lock" 2>/dev/null
+        rm -rf "$moved"
+      fi
+      continue
+    fi
+    sleep 0.1
+  done
+  date +%s >"$S/lock/at"
+}
+
+# Runs a function holding the session's lock.
+locked() {   # <function> [args]
+  local rc
+  lock_take || return 2
+  "$@"; rc=$?
+  rm -rf "$S/lock"
+  return $rc
+}
+
+# Appends one line to the session's trace: utc, turn, event, from, to, detail.
+# TURN is the turn the event leaves the cycle at.
+trace() {   # <event> <from> <to> <detail>
+  stamp
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$NOW" "${TURN:--}" "$1" "$2" "$3" "$(printf '%s' "$4" | tr '\t\n' '  ')" >>"$S/trace.tsv"
+}
+
+# fail.log is tab separated: utc, sid, where, message. Fields keep only [A-Za-z0-9 .,:_/()-].
+fail_clean() { printf '%s' "$1" | LC_ALL=C tr '\t\n' '  ' | LC_ALL=C tr -cd 'A-Za-z0-9 .,:_/()-' | cut -c1-300; }
+fail_seen() {   # prints how many lines of fail.log have been announced
+  local n=
+  [ -f "$CLARIFY_HOME/fail.seen" ] && read -r n <"$CLARIFY_HOME/fail.seen"
+  case $n in '' | *[!0123456789]*) n=0 ;; esac
+  echo "$n"
+}
+
+# Appends one line to fail.log and keeps its last 200 lines; fail.seen goes down
+# by the lines cut, so failures not yet announced still count. Needs no jq.
+fail_log() {   # <where> <message>
+  local f=$CLARIFY_HOME/fail.log n seen
+  stamp
+  mkdir -p "$CLARIFY_HOME" 2>/dev/null
+  printf '%s\t%s\t%s\t%s\n' "$NOW" "$(fail_clean "${SID:--}")" "$(fail_clean "$1")" "$(fail_clean "$2")" >>"$f" || return 0
+  n=$(wc -l <"$f"); n=$((n + 0))
+  [ "$n" -gt 200 ] || return 0
+  tail -n 200 "$f" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f" || return 0
+  seen=$(($(fail_seen) - (n - 200)))
+  [ "$seen" -ge 0 ] || seen=0
+  echo "$seen" >"$CLARIFY_HOME/fail.seen"
+}
+
+# Failures not yet announced: FAIL_NEW (how many), FAIL_LAST ("<where>: <message>"
+# of the newest) and FAIL_TOTAL (the lines of fail.log). Needs no jq.
+fail_unseen() {
+  local f=$CLARIFY_HOME/fail.log seen line rest
+  FAIL_NEW=0; FAIL_LAST=; FAIL_TOTAL=0
+  [ -s "$f" ] || return 0
+  FAIL_TOTAL=$(wc -l <"$f"); FAIL_TOTAL=$((FAIL_TOTAL + 0))
+  seen=$(fail_seen)
+  [ "$seen" -le "$FAIL_TOTAL" ] || seen=0   # fail.log was removed or cut by hand: all of it is new
+  [ "$FAIL_TOTAL" -gt "$seen" ] || return 0
+  FAIL_NEW=$((FAIL_TOTAL - seen))
+  line=$(tail -n 1 "$f"); rest=${line%$'\t'*}
+  FAIL_LAST="${rest##*$'\t'}: ${line##*$'\t'}"
+}
+fail_mark_seen() { echo "$FAIL_TOTAL" >"$CLARIFY_HOME/fail.seen"; }
+
+# Removes session directories untouched for more than 30 days, never the current one.
+prune_old() {
+  [ -d "$CLARIFY_HOME/sessions" ] || return 0
+  find "$CLARIFY_HOME/sessions" -mindepth 1 -maxdepth 1 -type d -mtime +30 ! -name "$SID" -exec rm -rf {} + 2>/dev/null
+  return 0
+}
+
+# ==== machine
+
+# Every transition and decision, on normalised input. Works on the session S
+# (use_session) and prints plain text.
+
+# Whether a classification (jq's compact output) has <field> true.
+m_says() { case $2 in *"\"$1\":true"*) return 0 ;; esac; return 1; }   # <field> <classification>
+
+# The sections a trigger injects, for a state (or a classification, which has
+# the same mode and flags): core, the mode, then each set flag in the order teach, advance_go, more.
+J_NAMES='def names: "core " + .mode + ([("teach", "advance_go", "more") as $f | select(.flags[$f]) | " " + $f] | add // "");'
+# A prompt joining the cycle ($c its classification, $kind its kind): its flags
+# merge, and so does its mode for a trigger.
+J_MERGE='reduce ($c.flags | keys_unsorted[]) as $k (.; .flags[$k] = ((.flags[$k] // false) or $c.flags[$k]))
+  | .more_pending = (.more_pending or $c.flags.more)
+  | if $kind == "trigger" and $c.mode == "interview" then .mode = "interview" else . end'
+
+# The owner's prompt: the prompt table. Prints the text to add to the agent's context, if any.
+# The classification may be given (the adapter computes it while reading the hook input).
+m_prompt() {   # <cwd> [classification], the prompt on stdin
+  local cwd=$1 class=${2:-} pf rc
+  # The common case first, with no further process: no cycle in this session and no phrase.
+  if [ -n "$class" ] && [ ! -e "$S/state.json" ] && ! m_says trigger "$class"; then return 0; fi
+  scratch || return 1
+  pf=$SCRATCH/m_prompt
+  cat >"$pf" || return 1
+  [ -n "$class" ] || class=$(jq -cRs "$T_CLASSIFY" <"$pf") || return 1
+  [ -e "$S/state.json" ] || m_says trigger "$class" || return 0
+  mkdir -p "$S" || return 1
+  locked m_prompt_locked "$cwd" "$class" "$pf" && return 0
+  rc=$?
+  rmdir "$S" 2>/dev/null   # a cycle that failed to start leaves no session directory
+  return $rc
+}
+
+# Prints the whole text to inject (r_inject: the failure notice in LEAD first),
+# or nothing when the row injects nothing. Each row makes its text before it saves
+# anything: when the text cannot be made, the state stays as it was and the hook
+# fails open as a whole.
+m_prompt_locked() {   # <cwd> <classification> <prompt file>
+  local cwd=$1 class=$2 pf=$3 from=IDLE kind=other line names text= act block= round=0 P_OPEN= old= how= steps
+  CYCLE=0 TURN=0
+  if [ -e "$S/state.json" ]; then
+    line=$(st_get '[(.state // ""), (.cycle | tostring), (.turn | tostring), (.round | tostring)] | join("\u001f")') || return
+    IFS=$'\037' read -r from CYCLE TURN round <<<"$line"
+    case $CYCLE$TURN$round in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+    case $from in IDLE | ARMED | ASKED | ANSWERING | WAITING | OPEN) ;; *) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  fi
+  # A prompt that fits several columns takes the first of: re-ask, trigger, release.
+  # A re-ask needs an open question, which only ASKED and ANSWERING have.
+  case $from in
+    ASKED | ANSWERING)
+      P_OPEN=$(led_get '[.questions[] | select(.status == "open") | .n | tostring] | join(", ")') || return
+      if m_says reask "$class" && [ -n "$P_OPEN" ]; then kind=reask; fi ;;
+  esac
+  if [ "$kind" = other ]; then
+    if m_says trigger "$class"; then kind=trigger
+    elif m_says release "$class"; then kind=release
+    fi
+  fi
+  if [ "$kind" = release ] && [ "$from" != IDLE ]; then
+    text=$(section released) || return
+    act=release
+  else
+    case $from in
+      IDLE)
+        [ "$kind" = trigger ] || return 0   # a release or any other prompt: nothing
+        CYCLE=$((CYCLE + 1))                # the new cycle's number, which its text names
+        names=$(jq -rn --argjson s "$class" "$J_NAMES"' $s | names') || return
+        text=$(sections $names) || return
+        act=new ;;
+      ARMED)
+        if [ "$kind" = trigger ]; then
+          names=$(st_get --arg kind "$kind" --argjson c "$class" "$J_NAMES ($J_MERGE) | names") || return
+          text=$(sections $names) || return
+        else
+          text=$(section armed) || return
+        fi
+        act=merge ;;
+      ASKED | ANSWERING)
+        if [ "$kind" = reask ]; then
+          block=$(r_questions "$round" "" true) || return
+          text=$(P_BLOCK=$block section reask) || return
+          r_fits "$text" ||
+            text=$(P_BLOCK="(the block is long: print it with bash \"$SELF\" show --session $SID and output it unchanged)" section reask) ||
+            return
+          act=reask
+        else
+          [ "$kind" = trigger ] || kind=reply
+          text=$(P_OPEN=${P_OPEN:-none} section reply) || return
+          act=reply
+        fi ;;
+      WAITING | OPEN)
+        if [ "$kind" = trigger ]; then   # the old cycle ends and a new one starts
+          old=$CYCLE CYCLE=$((CYCLE + 1))
+          if [ "$from" = WAITING ]; then how=superseded; else how=completed; fi
+          names=$(jq -rn --argjson s "$class" "$J_NAMES"' $s | names') || return
+          text=$(sections $names) || return
+          act=new
+        elif [ "$from" = WAITING ]; then
+          kind=reply
+          steps=$(led_get '.playbacks | last | [.steps[] | select(.risk == "high" and .confirmed == null) | .n | tostring] | join(", ")') || return
+          text=$(P_STEPS=$steps section waiting) || return
+          act=wait
+        else
+          act=complete   # OPEN and an ordinary prompt: the cycle is over, nothing is injected
+        fi ;;
+      *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+    esac
+  fi
+  text=$(r_inject "$text") || return
+  case $act in
+    new) { [ -z "$old" ] || m_end "$how" "$old"; } && m_new_cycle "$cwd" "$class" "$pf" prompt:trigger "$from" ;;
+    merge) m_merge "$from" "$from" "$kind" "$class" "$pf" ;;
+    reply) m_merge "$from" ANSWERING "$kind" "$class" "$pf" '.answers_this_reply = 0' ;;
+    reask) printf '%s\n' "$block" | set_block questions && m_merge "$from" ASKED reask "$class" "$pf" ;;
+    wait) m_join "$from" WAITING reply "$class" "$pf" ;;   # flags do not merge after the playback
+    release) m_close "$from" release released "$class" "$pf" ;;
+    complete) m_close "$from" other completed "$class" "$pf" ;;
+  esac || return
+  [ -z "$text" ] || printf '%s\n' "$text"
+}
+
+# Appends the prompt to the ledger, then applies [extra filter] to it ($t is the turn),
+# with [jq args] for that filter.
+m_led_prompt() {   # <kind> <classification> <prompt file> [extra filter [jq args...]]
+  local kind=$1 c=$2 p=$3 extra=${4:-}
+  shift 3; [ $# -eq 0 ] || shift
+  led_put --arg kind "$kind" --argjson c "$c" --rawfile p "$p" --argjson t "$TURN" --arg now "$NOW" "$@" \
+    '.prompts += [{turn: $t, at: $now, kind: $kind, advance_go: $c.flags.advance_go, text: $p}]'"${extra:+ | $extra}"
+}
+
+# A new cycle at ARMED: a new ledger, a new state. CYCLE is its number, <root> its
+# starting directory, the prompt its first. The trace records <event> from <state>.
+m_new_cycle() {   # <root> <classification> <prompt file> <event> <state>
+  stamp
+  TURN=1
+  led_put -n --arg sid "$SID" --argjson n "$CYCLE" --arg root "$1" --arg now "$NOW" \
+    '{v: 1, session: $sid, cycle: $n, started: $now, root: $root, prompts: [],
+      questions: [], none: [], playbacks: [], block: null, block_kind: null, ended: null}' || return
+  m_led_prompt trigger "$2" "$3" || return
+  st_put -n --arg sid "$SID" --argjson n "$CYCLE" --arg root "$1" --arg now "$NOW" --argjson c "$2" \
+    '{v: 1, session: $sid, cycle: $n, state: "ARMED", mode: $c.mode, flags: $c.flags,
+      more_pending: $c.flags.more, none: false, round: 0,
+      turn: 1, asked_turn: null, playback_turn: null, answers_this_reply: 0,
+      unlocked: [], root: $root, stop: {turn: 1, refusals: 0}, updated: $now}' || return
+  trace "$4" "$5" ARMED "cycle $CYCLE"
+  prune_old
+}
+
+# The prompt joins the cycle at the next turn, the state becomes <to>, and [extra state
+# filter] is applied ($kind and $c, the classification, are there for it).
+m_join() {   # <state> <to> <kind> <classification> <prompt file> [extra state filter]
+  stamp
+  TURN=$((TURN + 1))
+  m_led_prompt "$3" "$4" "$5" || return
+  st_put --arg to "$2" --arg kind "$3" --argjson c "$4" --argjson t "$TURN" --arg now "$NOW" \
+    ".state = \$to | .turn = \$t | .updated = \$now${6:+ | $6}" || return
+  trace "prompt:$3" "$1" "$2" ""
+}
+
+# As m_join, and the prompt's flags (and a trigger's mode) merge into the cycle (J_MERGE).
+m_merge() {   # <state> <to> <kind> <classification> <prompt file> [extra state filter]
+  m_join "$1" "$2" "$3" "$4" "$5" "$J_MERGE${6:+ | $6}"
+}
+
+# The owner's prompt ends the cycle (<how>: released, or completed from OPEN): it joins
+# the ledger as the last prompt, the state is IDLE and nothing stays unlocked.
+m_close() {   # <state> <kind> <how> <classification> <prompt file>
+  stamp
+  TURN=$((TURN + 1))
+  m_led_prompt "$2" "$4" "$5" '.ended = {how: $how, turn: $t, quote: null}' --arg how "$3" || return
+  st_put --argjson t "$TURN" --arg now "$NOW" '.state = "IDLE" | .turn = $t | .unlocked = [] | .updated = $now' || return
+  trace "prompt:$2" "$1" IDLE ""
+}
+
+# Cycle <n> ends without a prompt of its own (superseded by a new trigger, or dropped):
+# its ledger records how, at the turn TURN, with the owner's words when there are some.
+m_end() {   # <how> <cycle> [quote]
+  j_put "$S/cycle-$2.json" --arg how "$1" --argjson t "$TURN" --arg q "${3:-}" \
+    '.ended = {how: $how, turn: $t, quote: (if $q == "" then null else $q end)}'
+}
+
+# The sections the current cycle's trigger injects.
+m_protocol_names() { st_get "$J_NAMES names"; }
+
+# Refuses a command that is not valid in a state: one line on stderr, status 1.
+m_refuse() {   # <command> <state>
+  echo "clarify: '$1' is not valid now (state $2). Next: $(state_hint "$2")" >&2
+  return 1
+}
+
+# Stores stdin as the cycle's block, of the kind given.
+set_block() {   # <kind>
+  led_put --arg b "$(cat)" --arg k "$1" '.block = $b | .block_kind = $k'
+}
+
+# A round of questions, as JSON on stdin: validates it, stores it, prints the
+# question block and moves the state to ASKED.
+m_ask() {
+  local pf
+  [ -e "$S/state.json" ] || { m_refuse ask IDLE; return; }
+  scratch || return 2
+  pf=$SCRATCH/ask
+  cat >"$pf" || return 2
+  locked m_ask_locked "$pf"
+}
+
+m_ask_locked() {   # <payload file>
+  local pf=$1 line from round asked answers mode teach block rc
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.round | tostring), (.asked_turn | tostring),
+    (.answers_this_reply | tostring), .mode, (.flags.teach | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN round asked answers mode teach <<<"$line"
+  case $CYCLE$TURN$round$answers in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $from in
+    ARMED | ANSWERING | WAITING | OPEN) round=$((round + 1)) ;;
+    ASKED) [ "$asked" = "$TURN" ] || { m_refuse ask "$from"; return; } ;;   # the same turn: the round is replaced
+    IDLE) m_refuse ask "$from"; return ;;
+    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+  esac
+  jq -e '.questions | type == "array"' "$pf" >/dev/null 2>&1 ||
+    { echo 'clarify: the input is not valid JSON with a "questions" array' >&2; return 1; }
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  # Everything is made before anything is saved: a refusal changes nothing.
+  jq --slurpfile l "$LED" --arg from "$from" --argjson round "$round" --argjson answers "$answers" \
+    --arg mode "$mode" --argjson teach "$teach" "$T_ASK" "$pf" >"$SCRATCH/questions.json"
+  rc=$?
+  case $rc in 0) ;; 1) return 1 ;; *) j_fail $rc; return ;; esac
+  jq --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0].questions' "$LED" >"$SCRATCH/ledger.json" || return 2
+  block=$(r_questions "$round" "$SCRATCH/ledger.json") || return
+  stamp
+  # After a playback the gate closes fully: a go given for it no longer counts
+  # (named confirmations are worked out again by the next playback).
+  led_put --slurpfile q "$SCRATCH/questions.json" --arg from "$from" '.questions = $q[0].questions
+    | if ($from == "WAITING" or $from == "OPEN") and (.playbacks | length) > 0 then
+        (.playbacks | length - 1) as $i
+        | .playbacks[$i].steps |= map(if .confirmed == "go" then .confirmed = null else . end)
+        | .playbacks[$i].go = null
+      else . end' || return
+  printf '%s\n' "$block" | set_block questions || return
+  # A round with a new question meets the owner's request for more questions.
+  st_put --slurpfile q "$SCRATCH/questions.json" --argjson r "$round" --arg now "$NOW" \
+    '.state = "ASKED" | .round = $r | .asked_turn = .turn | .unlocked = [] | .updated = $now
+     | if $q[0].new > 0 then .more_pending = false else . end' || return
+  trace ask "$from" ASKED "round $round"
+  printf '%s\n' "$block"
+}
+
+# The owner's answers, as JSON on stdin: checks them all, records them and prints
+# one line per answer.
+m_answer() {
+  local pf
+  [ -e "$S/state.json" ] || { m_refuse answer IDLE; return; }
+  scratch || return 2
+  pf=$SCRATCH/answer
+  cat >"$pf" || return 2
+  locked m_answer_locked "$pf"
+}
+
+m_answer_locked() {   # <payload file>
+  local pf=$1 line from asked mode rc
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.asked_turn | tostring), .mode] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN asked mode <<<"$line"
+  [ "$from" = ANSWERING ] || { m_refuse answer "$from"; return; }
+  case $CYCLE$TURN$asked in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  jq -e '.answers | type == "array"' "$pf" >/dev/null 2>&1 ||
+    { echo 'clarify: the input is not valid JSON with an "answers" array' >&2; return 1; }
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  jq --slurpfile l "$LED" --argjson after "$asked" --arg mode "$mode" "$T_CHECKS$T_ANSWER" "$pf" >"$SCRATCH/answered.json"
+  rc=$?
+  case $rc in 0) ;; 1) return 1 ;; *) j_fail $rc; return ;; esac
+  stamp
+  led_put --slurpfile a "$SCRATCH/answered.json" '.questions = $a[0].questions' || return
+  st_put --slurpfile a "$SCRATCH/answered.json" --arg now "$NOW" \
+    '.answers_this_reply += $a[0].count | .updated = $now' || return
+  trace answer ANSWERING ANSWERING "$(jq -r '.numbers' "$SCRATCH/answered.json")"
+  jq -r '.lines[]' "$SCRATCH/answered.json"
+}
+
+# Nothing to ask: records the reason. ARMED stays ARMED (playback comes next),
+# ANSWERING stays ANSWERING.
+m_none() {   # <reason>
+  local r=$1
+  r=${r#"${r%%[![:space:]]*}"}; r=${r%"${r##*[![:space:]]}"}   # trimmed
+  [ -n "$r" ] || { echo "clarify: a reason is needed" >&2; return 1; }
+  [ -e "$S/state.json" ] || { m_refuse none IDLE; return; }
+  locked m_none_locked "$r"
+}
+
+m_none_locked() {   # <reason>
+  local line from
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN <<<"$line"
+  case $from in ARMED | ANSWERING) ;; *) m_refuse none "$from"; return ;; esac
+  case $CYCLE$TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  stamp
+  led_put --arg r "$1" --argjson t "$TURN" '.none += [{turn: $t, reason: $r}]' || return
+  st_put --arg now "$NOW" '.none = true | .more_pending = false | .updated = $now' || return
+  trace none "$from" "$from" "$1"
+  printf 'No questions: %s\n' "$1"
+}
+
+# What was understood and the plan, as JSON on stdin: settles the questions still
+# open, checks the steps, stores the playback and prints its block. The state becomes
+# WAITING while a high-risk step is unconfirmed, else OPEN.
+m_playback() {
+  local pf
+  [ -e "$S/state.json" ] || { m_refuse playback IDLE; return; }
+  scratch || return 2
+  pf=$SCRATCH/playback
+  cat >"$pf" || return 2
+  locked m_playback_locked "$pf"
+}
+
+m_playback_locked() {   # <payload file>
+  local pf=$1 line from none to waiting block rc
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.none | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN none <<<"$line"
+  case $CYCLE$TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $from in
+    ARMED) [ "$none" = true ] || { m_refuse playback "$from"; return; } ;;   # only after none
+    ANSWERING | WAITING | OPEN) ;;
+    IDLE | ASKED) m_refuse playback "$from"; return ;;
+    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+  esac
+  jq -e 'type == "object"' "$pf" >/dev/null 2>&1 ||
+    { echo 'clarify: the input is not valid JSON with "understood" and "steps"' >&2; return 1; }
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  # Everything is made before anything is saved: a refusal changes nothing.
+  jq --slurpfile l "$LED" --slurpfile s "$S/state.json" "$T_CHECKS$J_RISK$T_PLAYBACK" "$pf" >"$SCRATCH/playback.json"
+  rc=$?
+  case $rc in 0) ;; 1) return 1 ;; *) j_fail $rc; return ;; esac
+  line=$(jq -r '[.state, .waiting] | join("\u001f")' "$SCRATCH/playback.json") || return 2
+  IFS=$'\037' read -r to waiting <<<"$line"
+  jq --slurpfile p "$SCRATCH/playback.json" '.questions = $p[0].questions | .playbacks += [$p[0].playback]' \
+    "$LED" >"$SCRATCH/ledger.json" || return 2
+  block=$(r_playback "$SCRATCH/ledger.json") || return
+  stamp
+  led_put --slurpfile p "$SCRATCH/playback.json" '.questions = $p[0].questions | .playbacks += [$p[0].playback]' || return
+  printf '%s\n' "$block" | set_block playback || return
+  st_put --slurpfile p "$SCRATCH/playback.json" --arg now "$NOW" \
+    '.state = $p[0].state | .playback_turn = .turn | .unlocked = $p[0].unlocked | .updated = $now' || return
+  trace playback "$from" "$to" "${waiting:+waiting: $waiting}"
+  printf '%s\n' "$block"
+}
+
+# go and drop take the owner's words: trimmed, they must be in the latest owner
+# prompt. Runs m_<go|drop>_locked with the words as stored and as shown (line breaks
+# as spaces); the words are also in $SCRATCH/quote.
+m_quoted() {   # <go|drop> <the owner's words>
+  local q=$2 shown
+  q=${q#"${q%%[![:space:]]*}"}; q=${q%"${q##*[![:space:]]}"}   # trimmed
+  [ -n "$q" ] || { echo "clarify: the owner's words are needed" >&2; return 1; }
+  [ -e "$S/state.json" ] || { m_refuse "$1" IDLE; return; }
+  scratch || return 2
+  printf '%s' "$q" >"$SCRATCH/quote" || return 2
+  shown=${q//$'\r\n'/ }; shown=${shown//$'\r'/ }; shown=${shown//$'\n'/ }
+  locked "m_$1_locked" "$q" "$shown"
+}
+
+# The checks go and drop share, holding the lock: the state allows <command>; in
+# WAITING the owner has replied since the playback; $SCRATCH/quote is in the latest
+# owner prompt, which is left in $SCRATCH/latest. Sets FROM, CYCLE, TURN.
+m_quote_check() {   # <go|drop>
+  local line pbt start
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.playback_turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r FROM CYCLE TURN pbt <<<"$line"
+  case $CYCLE$TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $1:$FROM in
+    go:WAITING | drop:WAITING | drop:ANSWERING) ;;
+    *) m_refuse "$1" "$FROM"; return ;;
+  esac
+  if [ "$FROM" = WAITING ]; then
+    case $pbt in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+    [ "$TURN" -gt "$pbt" ] ||
+      { echo "clarify: the owner has not replied since the playback. Next: output the playback block and end the turn" >&2; return 1; }
+  fi
+  led_file || return
+  j_get "$LED" -j '(.prompts | last | .text) // ""' >"$SCRATCH/latest" || return
+  quote_ok "$SCRATCH/quote" "$SCRATCH/latest" && return 0
+  start=$(jq -rn --rawfile p "$SCRATCH/latest" '$p | .[:200] | gsub("\r\n|\r|\n"; " ")') || return 2
+  echo "clarify: those words are not in the owner's message. It starts: \"$start\"" >&2
+  return 1
+}
+
+# The owner's go: confirms every unconfirmed high-risk step of the latest playback.
+m_go_locked() {   # <the owner's words> <as shown>
+  local line numbers unlocked
+  m_quote_check go || return
+  # The steps this go confirms, and what is unlocked once they are confirmed.
+  line=$(led_get "$J_RISK"' .playbacks | last | .steps as $s
+    | [([$s[] | select(.risk == "high" and .confirmed == null) | .n | tostring] | join(", ")),
+       (unlocked_by($s | go_confirm) | tojson)] | join("\u001f")') || return
+  IFS=$'\037' read -r numbers unlocked <<<"$line"
+  stamp
+  led_put --argjson t "$TURN" --arg q "$1" "$J_RISK"'(.playbacks | length - 1) as $i
+    | .playbacks[$i].steps |= go_confirm
+    | .playbacks[$i].go = {turn: $t, quote: $q}' || return
+  st_put --argjson u "$unlocked" --arg now "$NOW" '.state = "OPEN" | .unlocked = $u | .updated = $now' || return
+  trace go WAITING OPEN "steps $numbers"
+  printf 'Go recorded (you said "%s"). Confirmed steps: %s. Unlocked: %s.\n' "$2" "$numbers" \
+    "$(jq -rn --argjson u "$unlocked" '$u | join(", ")')"
+}
+
+# The owner's words end the cycle. When the latest owner prompt is itself a trigger,
+# a new cycle starts from it, with the old cycle's root.
+m_drop_locked() {   # <the owner's words> <as shown>
+  local class root
+  m_quote_check drop || return
+  class=$(jq -cRs "$T_CLASSIFY" <"$SCRATCH/latest") || return 2
+  root=$(st_get .root) || return
+  stamp
+  m_end dropped "$CYCLE" "$1" || return
+  if m_says trigger "$class"; then
+    CYCLE=$((CYCLE + 1))
+    m_new_cycle "$root" "$class" "$SCRATCH/latest" drop "$FROM" || return
+    printf '%s\n' "Dropped (you said \"$2\"). A new clarify cycle started from the owner's latest message: ask, or none then playback."
+  else
+    st_put --arg now "$NOW" '.state = "IDLE" | .unlocked = [] | .updated = $now' || return
+    trace drop "$FROM" IDLE ""
+    printf '%s\n' "Dropped (you said \"$2\"). The clarify cycle is over."
+  fi
+}
+
+# Whether a shell command is one of this script's own commands (J_SELF): status 0 yes, 1 no,
+# 2 the check itself failed (a jq program that does not compile, for one).
+is_self() {   # <command>
+  local rc
+  printf '%s' "$1" | jq -e -Rs --arg self "$SELF" "$J_SELF" >/dev/null 2>&1
+  rc=$?
+  case $rc in 0 | 1) return $rc ;; *) return 2 ;; esac
+}
+
+# The gate, for one action. <tool> names it in the trace; <action file> holds the normalised
+# action, whose root is taken from the state here; <command> is a shell action's command ("" for
+# any other). Prints pass, allow<US><reason> or deny<US><reason>. Reads the state without the lock;
+# its only write is the trace row of a deny or of an allow of this script's own command. The trace
+# holds the tool, the class and the categories, never the command or a path.
+m_tool() {   # <tool> <action file> <command>
+  local tool=$1 af=$2 own= line st cls cats covered self detail reason=
+  # A check that fails vouches for nothing: it is logged, and the gate decides as for any command.
+  case $3 in
+    *"$SELF"*)
+      is_self "$3"
+      case $? in 0) own=1 ;; 1) ;; *) fail_log "hook tool" "internal error (the check of its own command failed)" ;; esac ;;
+  esac
+  if [ ! -e "$S/state.json" ]; then   # no cycle: nothing to decide, and nothing is written
+    if [ -n "$own" ]; then printf 'allow\037%s\n' "$MSG_TOOL_OWN"; else echo pass; fi
+    return 0
+  fi
+  line=$(st_get --slurpfile a "$af" --arg tmpdir "${TMPDIR:-}" --arg home "${HOME:-}" "$J_TOOLCLASS$J_GATE") || return
+  IFS=$'\037' read -r st TURN cls cats covered self <<<"$line"
+  case $TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $st in IDLE | ARMED | ASKED | ANSWERING | WAITING | OPEN) ;; *) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  detail="$tool $cls ${cats:--}"; detail=${detail//, /,}   # e.g. "Bash high history,push"
+  if [ -n "$own" ]; then
+    trace tool:allow "$st" "$st" "$detail"
+    printf 'allow\037%s\n' "$MSG_TOOL_OWN"
+    return 0
+  fi
+  if [ "$st" != IDLE ] && [ "$self" = true ]; then
+    reason=$MSG_TOOL_SELF   # the hook entry: refused in every state of a cycle, whatever is unlocked
+  else
+    case $st:$cls in
+      IDLE:* | *:none) ;;
+      ARMED:*) reason=$MSG_TOOL_ARMED ;;
+      ASKED:*) reason=$MSG_TOOL_ASKED ;;
+      ANSWERING:*) reason=$MSG_TOOL_ANSWERING ;;
+      WAITING:high) [ "$covered" = true ] || reason=$(printf "$MSG_TOOL_WAITING" "$cats") ;;
+      OPEN:high) [ "$covered" = true ] || reason=$(printf "$MSG_TOOL_OPEN" "$cats") ;;
+    esac
+  fi
+  [ -n "$reason" ] || { echo pass; return 0; }
+  trace tool:deny "$st" "$st" "$detail"
+  printf 'deny\037%s\n'"$MSG_CMD_LINE"'\n' "$reason" "$SELF" "$SID"
+}
+
+# Whether the stored block of the current cycle is in the message in <file>: prints yes, no or none
+# (no block is stored). Uses contains_block of T_CHECKS. The message is read from the file, never from an argument.
+block_in() {   # <message file>
+  led_get --rawfile m "$1" "$T_CHECKS"'(.block // "") as $b | if $b == "" then "none" else (contains_block($b; $m) | if . then "yes" else "no" end) end'
+}
+
+# The stored block of the current cycle as a turn-end refusal shows it: the block itself, or nothing when
+# Claude Code would misread it (it holds "No such file" or "can't open") or it is longer than STOP_BLOCK_MAX.
+stop_block() {
+  led_get --argjson max "$STOP_BLOCK_MAX" '(.block // "") as $b
+    | if ($b | contains("No such file") or contains("can'"'"'t open")) or ($b | length) > $max then "" else $b end'
+}
+
+# The turn-end refusal count of this turn, kept in state.stop. Runs under the lock. Sets STOP_GAVE_UP to
+# 1 when two refusals were already given in this turn (nothing is written then); otherwise records one more.
+m_stop_count() {
+  local line sturn n turn
+  STOP_GAVE_UP=
+  line=$(st_get '(.stop // {}) as $s | [($s.turn | tostring), (($s.refusals // 0) | tostring), (.turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r sturn n turn <<<"$line"
+  case $turn$n in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  [ "$sturn" = "$turn" ] || n=0
+  if [ "$n" -ge 2 ]; then STOP_GAVE_UP=1; return 0; fi
+  st_put --argjson t "$turn" --argjson n "$((n + 1))" '.stop = {turn: $t, refusals: $n}'
+}
+
+# May the turn end? <message file> holds the last message; <background> is yes when a background task is
+# running. Prints pass or refuse<US><reason>; the reason runs over several lines. Reads the state without the
+# lock; with no cycle or in IDLE it writes nothing. A refusal is counted first (twice per turn at most), then
+# given; the third time it gives up.
+m_stop() {   # <message file> <background: yes|no>
+  local st pb line need= reason kind block
+  [ -e "$S/state.json" ] || { echo pass; return 0; }
+  line=$(st_get '[.state, (.turn | tostring), (.playback_turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r st TURN pb <<<"$line"
+  case $TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $st in
+    IDLE) echo pass; return 0 ;;
+    ARMED | ANSWERING)
+      [ "$2" != yes ] || { echo pass; return 0; }
+      reason=$MSG_STOP_OPEN$'\n'$(printf "$MSG_CMD_LINE" "$SELF" "$SID"); kind=ask ;;
+    ASKED) need=1; reason=$MSG_STOP_ASKED; kind=question ;;
+    WAITING | OPEN)
+      [ "$pb" = "$TURN" ] || { echo pass; return 0; }
+      need=1; reason=$MSG_STOP_PLAYBACK; kind=playback ;;
+    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+  esac
+  if [ -n "$need" ]; then
+    case $(block_in "$1") in yes | none) echo pass; return 0 ;; no) ;; *) return 2 ;; esac
+  fi
+  locked m_stop_count || return
+  if [ -n "$STOP_GAVE_UP" ]; then
+    fail_log "hook stop" "stop gave up"
+    trace stop:giveup "$st" "$st" "$kind"
+    echo pass; return 0
+  fi
+  if [ -n "$need" ]; then
+    block=$(stop_block) || return 2
+    if [ -n "$block" ]; then reason="$reason $MSG_STOP_BLOCK"$'\n\n'$block
+    else reason="$reason $MSG_STOP_SHOW"$'\n\n'$(printf "$MSG_SHOW_LINE" "$SELF" "$SID"); fi
+  fi
+  trace stop:refuse "$st" "$st" "$kind"
+  printf 'refuse\037%s\n' "$reason"
+}
+
+# ==== render
+
+# The three status lines, from the state and the current ledger.
+r_status() {
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  st_get --slurpfile l "$LED" '
+    def names: if length == 0 then "none" else join(", ") end;
+    def count($s): [$l[0].questions[] | select(.status == $s)] | length;
+    "state: \(.state)   cycle: \(.cycle)   mode: \(.mode)   flags: \([.flags | to_entries[] | select(.value) | .key] | names)",
+    "questions: \(count("open")) open, \(count("answered")) answered, \(count("assumed")) assumed, \(count("parked")) parked",
+    "unlocked: \(.unlocked | names)"'
+}
+
+# The question block of a round, from the current ledger or from the ledger file
+# given (empty: the current one); with "true" as the third word, only its open questions.
+r_questions() {   # <round> [ledger file] [true]
+  local f=${2:-} mode
+  [ -n "$f" ] || { led_file || return; f=$LED; }
+  mode=$(st_get .mode) || return
+  j_get "$f" -r --argjson round "$1" --arg mode "$mode" --argjson open "${3:-false}" "$T_QBLOCK"
+}
+
+# The playback block of the latest playback in a ledger file.
+r_playback() { j_get "$1" -r "$T_PBLOCK"; }   # <ledger file>
+
+# The Markdown export of the latest playback: the same lines, other headings.
+r_export() { j_get "$1" -r "$T_EXPORT"; }   # <ledger file>
+
+# The failure notice for the owner, from fail_unseen.
+r_notice() { printf "$MSG_NOTICE" "$FAIL_NEW" "$FAIL_LAST" "$SELF"; }
+
+# The whole text injected for an owner's prompt: LEAD (the failure notice, when one
+# is due) and <text>, joined by a blank line and cut to INJECT_CAP characters as one.
+r_inject() {   # <text>
+  jq -nr --arg lead "${LEAD:-}" --arg text "$1" --argjson n "$INJECT_CAP" "$J_INJECT"' inject | cap($n)'
+}
+# Whether LEAD and <text> fit in INJECT_CAP characters uncut.
+r_fits() {   # <text>
+  jq -en --arg lead "${LEAD:-}" --arg text "$1" --argjson n "$INJECT_CAP" "$J_INJECT"' inject | length <= $n' >/dev/null
+}
+
+# ==== adapter: claude code
+
+# Everything that knows Claude Code's hook JSON lives between this line and "end adapter".
+
+# Reads the hook JSON on stdin into H_SID, H_CWD, H_TOOL and, for a prompt hook,
+# H_CLASS (the prompt's classification, compact JSON); writes $H_DIR/input.json
+# and $H_DIR/prompt (the prompt, byte for byte). One jq call: it runs on every prompt.
+a_read() {
+  local prog json
+  prog='def classify: (
+'"$T_CLASSIFY"'
+);
+def field: tostring | if test("[\n\u001f]") then error("a hook field holds a line break") else . end;
+([(.session_id // "" | field), (.cwd // "" | field), (.tool_name // "" | field),
+  (if $hook == "prompt" then (.prompt // "" | tostring | classify | tojson) else "" end)] | join("\u001f"))
++ "\n" + tojson + "\n" + (.prompt // "" | tostring)'
+  jq -j --arg hook "$H_HOOK" "$prog" >"$H_DIR/read" || return 1
+  { IFS=$'\037' read -r H_SID H_CWD H_TOOL H_CLASS && IFS= read -r json; } <"$H_DIR/read" || return 1
+  printf '%s\n' "$json" >"$H_DIR/input.json"
+  tail -n +3 "$H_DIR/read" >"$H_DIR/prompt"
+}
+
+# Prints the answer to a prompt hook: <text> added to the agent's context, and
+# <notice> shown to the owner. Nothing when both are empty.
+a_context() {   # <text> [notice]
+  [ -n "$1" ] || [ -n "${2:-}" ] || return 0
+  jq -cn --arg t "$1" --arg m "${2:-}" '
+    (if $t == "" then {} else {hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $t}} end)
+    + (if $m == "" then {} else {systemMessage: $m} end)'
+}
+
+# The one answer that needs no jq.
+a_nojq() { echo '{"systemMessage":"clarify: jq was not found, so the clarify gate is off. Install jq 1.6 or later."}'; }
+
+# The machine's text already holds LEAD (r_inject); with no text of its own, LEAD goes alone.
+h_prompt() {
+  local text
+  a_read || return
+  use_session "$H_SID" || return
+  text=$(m_prompt "$H_CWD" "$H_CLASS" <"$H_DIR/prompt") || return
+  a_context "${text:-$LEAD}" "$N_MSG"
+}
+# Reads a tool hook's JSON on stdin into H_SID, H_TOOL and H_CMD (a shell action's command; "" for
+# any other action, or when the command holds a NUL), and writes the normalised action to
+# $H_DIR/action.json. One jq call: it runs on every tool call. The action's root is left "" here;
+# the machine takes it from the state. jq's own errors are not kept: they could quote the input.
+a_action() {
+  local prog json
+  prog='def field: tostring | if test("[\n\u001f]") then error("a hook field holds a line break") else . end;
+(.tool_name // "" | tostring) as $t
+| (.cwd // "" | tostring) as $cwd
+| (if $t == "Bash" then {kind: "shell", command: (.tool_input.command // "" | tostring), cwd: $cwd, root: ""}
+   elif $t == "Edit" or $t == "Write" or $t == "MultiEdit" or $t == "NotebookEdit" then
+     {kind: "file", path: (.tool_input.file_path // .tool_input.notebook_path // "" | tostring), cwd: $cwd, root: ""}
+   elif ($t | startswith("mcp__")) then {kind: "mcp", name: $t}
+   else {kind: "other"} end) as $a
+| ([(.session_id // "" | field), ($t | field)] | join("\u001f")) + "\n" + ($a | tojson) + "\n"
+  + (if $a.kind == "shell" and (any($a.command | explode[]; . == 0) | not) then $a.command else "" end)'
+  jq -j "$prog" >"$H_DIR/read" 2>/dev/null || { echo "clarify: the tool hook input cannot be read" >&2; return 1; }
+  H_CMD=
+  { IFS=$'\037' read -r H_SID H_TOOL && IFS= read -r json && { IFS= read -r -d '' H_CMD || :; }; } <"$H_DIR/read" || return 1
+  printf '%s\n' "$json" >"$H_DIR/action.json"
+}
+
+# Prints the answer to a tool hook: the call is denied, or allowed without asking the owner, for <reason>.
+a_permission() {   # <deny|allow> <reason>
+  jq -cn --arg d "$1" --arg r "$2" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: $d, permissionDecisionReason: $r}}'
+}
+a_deny() { a_permission deny "$1"; }     # <reason>
+a_allow() { a_permission allow "$1"; }   # <reason>
+
+h_tool() {
+  local line decision reason
+  a_action || return
+  use_session "$H_SID" || return
+  line=$(m_tool "$H_TOOL" "$H_DIR/action.json" "$H_CMD") || return
+  decision=${line%%$'\037'*} reason=${line#*$'\037'}   # the reason may run over several lines
+  case $decision in
+    deny) a_deny "$reason" ;;
+    allow) a_allow "$reason" ;;
+  esac
+}
+
+# Reads a stop hook's JSON on stdin into H_SID and H_BG (yes when a background task is running), and writes
+# the last message, byte for byte, to $H_DIR/message. An entry of background_tasks describes one task in
+# flight; its status is not documented, so it counts unless it names an end. stop_hook_active decides
+# nothing: the refusal count in the state file is the limit.
+a_stop() {
+  local prog
+  prog='def field: tostring | if test("[\n\u001f]") then error("a hook field holds a line break") else . end;
+([(.session_id // "" | field),
+  ([(.background_tasks // [] | if type == "array" then .[] else empty end)
+    | select((type == "object" | not) or (((.status // "") | tostring | ascii_downcase) as $s
+        | ["completed", "failed", "killed", "cancelled", "canceled", "stopped", "done"] | index($s) | not))]
+   | if length > 0 then "yes" else "no" end)] | join("\u001f"))
++ "\n" + (.last_assistant_message // "" | tostring)'
+  jq -j "$prog" >"$H_DIR/read" 2>/dev/null || { echo "clarify: the stop hook input cannot be read" >&2; return 1; }
+  IFS=$'\037' read -r H_SID H_BG <"$H_DIR/read" || return 1
+  tail -n +2 "$H_DIR/read" >"$H_DIR/message"
+}
+
+# A refusal goes out on stderr, status 10 for hook_run (exit 2).
+a_refuse_stop() { printf '%s\n' "$1"; return 10; }   # <reason>
+
+h_stop() {
+  local line decision reason
+  a_stop || return
+  use_session "$H_SID" || return
+  line=$(m_stop "$H_DIR/message" "$H_BG") || return
+  decision=${line%%$'\037'*} reason=${line#*$'\037'}   # the reason runs over several lines
+  [ "$decision" != refuse ] || a_refuse_stop "$reason"
+}
+
+# The hooks fail open. A handler runs in a subshell with its output captured:
+# status 0 prints that output; status 10 is a Stop refusal (the text goes to
+# stderr, exit 2); any other status logs one line to fail.log and prints nothing
+# of its own. A prompt hook first writes the heartbeat and works out the failure
+# notice, which goes out even when its handler then fails: N_MSG for the owner,
+# LEAD (the notice section) put first in the agent's context.
+hook_run() {   # <prompt|tool|stop>
+  local out rc err SID
+  case ${1:-} in prompt | tool | stop) ;; *) return 0 ;; esac
+  H_HOOK=$1 N_MSG= LEAD= FAIL_NEW=0
+  exec 3>&2 2>/dev/null
+  if [ "$1" = prompt ]; then
+    stamp
+    mkdir -p "$CLARIFY_HOME" && echo "$NOW" >"$CLARIFY_HOME/heartbeat"
+    fail_unseen
+  fi
+  if ! command -v jq >/dev/null; then
+    fail_log "hook $1" "jq not found"
+    [ "$1" != prompt ] || a_nojq
+    return 0
+  fi
+  if [ "$FAIL_NEW" -gt 0 ]; then
+    N_MSG=$(r_notice)
+    LEAD=$(P_COUNT=$FAIL_NEW P_LAST=$FAIL_LAST section notice)
+    fail_mark_seen
+  fi
+  if ! scratch; then
+    fail_log "hook $1" "no temp directory"
+    a_context "$LEAD" "$N_MSG"
+    return 0
+  fi
+  H_DIR=$SCRATCH
+  out=$(h_"$1" 2>"$H_DIR/err"); rc=$?
+  case $rc in
+    0) [ -z "$out" ] || printf '%s\n' "$out" ;;
+    10) printf '%s\n' "$out" >&3; return 2 ;;
+    *)
+      err=; [ -s "$H_DIR/err" ] && read -r err <"$H_DIR/err"
+      [ -s "$H_DIR/read" ] && IFS=$'\037' read -r SID _ <"$H_DIR/read"   # the session, as given, for the log line
+      fail_log "hook $1" "${err:-status $rc}"
+      a_context "$LEAD" "$N_MSG" ;;
+  esac
+  return 0
+}
+
+# ==== end adapter
+
+# ==== commands
+
+usage() {
+  echo "usage: clarify <command> [--session <id>]" >&2
+  echo "commands: ask, answer, none [--reason <text>], playback, go [--quote <text>], drop [--quote <text>]," >&2
+  echo "          show, status [--trace], export, protocol [--section <name>], doctor, classify," >&2
+  echo "          hook <prompt|tool|stop>," >&2
+  echo "          check-block --message-file <file>, toolclass [--tmpdir <dir>] [--home <dir>]" >&2
+}
+
+# The class of one normalised action, read as JSON on stdin: {"class":..,"categories":[..]}.
+# The temp directory and the home directory default to TMPDIR and HOME.
+cmd_toolclass() {   # [--tmpdir <dir>] [--home <dir>]
+  local tmpdir=${TMPDIR:-} home=${HOME:-} rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tmpdir) [ $# -ge 2 ] || { usage; return 2; }; tmpdir=$2; shift 2 ;;
+      --home) [ $# -ge 2 ] || { usage; return 2; }; home=$2; shift 2 ;;
+      *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
+    esac
+  done
+  jq -cn --arg tmpdir "$tmpdir" --arg home "$home" "$J_TOOLCLASS"'
+    [inputs] | if length == 1 and (.[0] | type) == "object" then .[0] | toolclass else error("not one action") end' 2>/dev/null
+  rc=$?
+  case $rc in
+    0) ;;
+    3) echo "clarify: internal error (a jq program does not compile)" >&2; return 2 ;;
+    *) echo "clarify: the input is not one JSON action" >&2; return 1 ;;
+  esac
+}
+
+# The named sections of protocol.md, filled in and joined by blank lines.
+# {{CMD}}, {{SID}} and {{CYCLE}} come from SELF, SID and CYCLE; the other
+# placeholders from P_OPEN, P_STEPS, P_BLOCK, P_COUNT, P_LAST.
+sections() {   # <name>...
+  jq -nr --rawfile proto "$PROTOCOL" --arg names "$*" \
+    --arg CMD "bash \"$SELF\"" --arg SID "${SID:-}" --arg CYCLE "${CYCLE:-}" \
+    --arg OPEN "${P_OPEN:-}" --arg STEPS "${P_STEPS:-}" --arg BLOCK "${P_BLOCK:-}" \
+    --arg COUNT "${P_COUNT:-}" --arg LAST "${P_LAST:-}" "$T_SECTIONS" || return 2
+}
+section() { sections "$1"; }   # <name>
+
+# The session of a command: --session, else CLAUDE_CODE_SESSION_ID.
+cmd_session() {   # <id from --session, or empty>
+  local id=${1:-${CLAUDE_CODE_SESSION_ID:-}}
+  [ -n "$id" ] || { echo "clarify: no session id" >&2; return 2; }
+  use_session "$id"
+}
+
+# The three status lines; with "trace", the sequence of states on one line (the
+# "to" of every traced change of state).
+cmd_status() {   # [trace]
+  if [ -n "${1:-}" ]; then
+    [ -s "$S/trace.tsv" ] || { echo; return 0; }
+    awk -F '\t' '$4 != $5 { printf "%s%s", sep, $5; sep = " " } END { print "" }' "$S/trace.tsv"
+    return
+  fi
+  if [ ! -e "$S/state.json" ]; then echo "state: IDLE   (no clarify cycle in this session)"; return 0; fi
+  r_status
+}
+
+# The Markdown export of the current cycle's latest playback. Writes nothing.
+cmd_export() {
+  local n
+  [ -e "$S/state.json" ] || { echo "clarify: no playback yet (no clarify cycle in this session)" >&2; return 1; }
+  led_file || return
+  n=$(j_get "$LED" '.playbacks | length') || return
+  [ "$n" -gt 0 ] || { echo "clarify: no playback yet in this cycle. Next: ask, or none then playback" >&2; return 1; }
+  r_export "$LED"
+}
+
+# One line per check, each opened by a status word of six characters; exit 1 when
+# any line is FAIL. It needs no session. It writes nothing, except that it creates
+# the data directory (left empty) to find out whether it can.
+cmd_doctor() {
+  local fails=0 hb= ago= cutoff= recent= n=0 hooks=
+  say_() { printf '%-6s%s\n' "$1" "$2"; [ "$1" != FAIL ] || fails=$((fails + 1)); }
+  say_ ok "bash ${BASH_VERSION:-unknown}"
+  if command -v jq >/dev/null && [ "$(jq -n '"a" | test("a")' 2>/dev/null)" = true ]; then
+    say_ ok "jq $(jq --version 2>/dev/null)"
+  else
+    say_ FAIL "jq: not found, or it has no regex support"
+  fi
+  if mkdir -p "$CLARIFY_HOME" 2>/dev/null && [ -d "$CLARIFY_HOME" ] && [ -w "$CLARIFY_HOME" ]; then
+    say_ ok "data directory: $CLARIFY_HOME"
+  else
+    say_ FAIL "data directory: $CLARIFY_HOME cannot be created or written"
+  fi
+  hooks=${SELF%/*}/../hooks/hooks.json
+  if [ -f "$hooks" ] && n=$(jq -r '[.hooks | keys[] | select(. == "UserPromptSubmit" or . == "PreToolUse" or . == "Stop")] | length' "$hooks" 2>/dev/null) && [ "$n" = 3 ]; then
+    say_ ok "hooks file: 3 events"
+  else
+    say_ FAIL "hooks file: $hooks is missing, damaged, or lacks one of UserPromptSubmit, PreToolUse, Stop"
+  fi
+  if [ -s "$CLARIFY_HOME/heartbeat" ]; then
+    read -r hb <"$CLARIFY_HOME/heartbeat"
+    ago=$(jq -nr --arg t "$hb" '
+      (now - ($t | fromdateiso8601)) as $s
+      | if $s < 0 then empty
+        elif $s < 120 then "\($s | floor) seconds ago"
+        elif $s < 7200 then "\($s / 60 | floor) minutes ago"
+        elif $s < 172800 then "\($s / 3600 | floor) hours ago"
+        else "\($s / 86400 | floor) days ago" end' 2>/dev/null)
+    say_ ok "last prompt hook: $hb${ago:+ ($ago)}"
+  else
+    say_ warn "no prompt hook has run yet (it writes the heartbeat on every prompt; if you expected one, the hooks are not registered)"
+  fi
+  if [ -s "$CLARIFY_HOME/fail.log" ]; then
+    cutoff=$(jq -rn 'now - 604800 | todate' 2>/dev/null)
+    recent=$(awk -F '\t' -v c="$cutoff" '$1 >= c' "$CLARIFY_HOME/fail.log")
+  fi
+  if [ -z "$recent" ]; then
+    say_ ok "no gate failures"
+  else
+    n=$(printf '%s\n' "$recent" | wc -l); n=$((n + 0))
+    say_ FAIL "gate failures: $n (last 7 days; the last five follow: time, session, where, message)"
+    printf '%s\n' "$recent" | tail -n 5 | sed 's/^/        /'
+  fi
+  echo "To delete all clarify data: rm -r $CLARIFY_HOME"
+  [ "$fails" -eq 0 ]
+}
+
+# The protocol of this session's cycle (core, mode, flags), or one section of it.
+# With no cycle yet, {{CYCLE}} is the number the first cycle will get.
+cmd_protocol() {   # [section name]
+  local names="core gate"
+  CYCLE=1
+  if [ -e "$S/state.json" ]; then
+    CYCLE=$(st_get .cycle) && names=$(m_protocol_names) || return
+  fi
+  if [ -n "${1:-}" ]; then section "$1"; else sections $names; fi
+}
+
+# The stored block of the current cycle.
+cmd_show() {
+  local block
+  [ -e "$S/state.json" ] || { echo "clarify: no clarify cycle in this session" >&2; return 1; }
+  block=$(led_get '.block // empty') || return
+  [ -n "$block" ] || { echo "clarify: no block is stored in this cycle" >&2; return 1; }
+  printf '%s\n' "$block"
+}
+
+# Exit 0 when the stored block is in the message file, 1 when it is not or no block is stored; prints nothing.
+cmd_check_block() {   # <message file>
+  local r
+  [ -f "$1" ] && [ -r "$1" ] || { echo "clarify: cannot read the message file" >&2; return 2; }
+  [ -e "$S/state.json" ] || return 1
+  r=$(block_in "$1") || return 2
+  [ "$r" = yes ]
+}
+
+main() {
+  local msgfile= cmd=${1:-} sid= sect= reason= has_reason= quote= has_quote= with_trace=
+  if [ -z "$cmd" ]; then usage; return 2; fi
+  shift
+  case $cmd in
+    hook) hook_run "${1:-}"; return ;;
+    classify) classify_prompt; return ;;
+    toolclass) cmd_toolclass "$@"; return ;;
+    ask | answer | none | playback | go | drop | show | status | export | protocol | doctor | check-block) ;;
+    *)
+      echo "clarify: unknown command '$cmd'" >&2
+      usage
+      return 2 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --session) [ $# -ge 2 ] || { usage; return 2; }; sid=$2; shift 2 ;;
+      --section) [ $# -ge 2 ] && [ "$cmd" = protocol ] || { usage; return 2; }; sect=$2; shift 2 ;;
+      --reason) [ $# -ge 2 ] && [ "$cmd" = none ] || { usage; return 2; }; reason=$2; has_reason=1; shift 2 ;;
+      --quote)
+        [ $# -ge 2 ] && { [ "$cmd" = go ] || [ "$cmd" = drop ]; } || { usage; return 2; }
+        quote=$2; has_quote=1; shift 2 ;;
+      --message-file) [ $# -ge 2 ] && [ "$cmd" = check-block ] || { usage; return 2; }; msgfile=$2; shift 2 ;;
+      --trace) [ "$cmd" = status ] || { usage; return 2; }; with_trace=trace; shift ;;
+      *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
+    esac
+  done
+  if [ "$cmd" = doctor ]; then cmd_doctor; return; fi   # needs no session
+  cmd_session "$sid" || return 2
+  case $cmd in
+    check-block) [ -n "$msgfile" ] || { usage; return 2; }; cmd_check_block "$msgfile"; return ;;
+    ask) m_ask ;;
+    answer) m_answer ;;
+    none)
+      [ -n "$has_reason" ] || reason=$(cat)   # with --reason, stdin is never read
+      m_none "$reason" ;;
+    playback) m_playback ;;
+    go | drop)
+      [ -n "$has_quote" ] || quote=$(cat)   # with --quote, stdin is never read
+      m_quoted "$cmd" "$quote" ;;
+    show) cmd_show ;;
+    status) cmd_status "$with_trace" ;;
+    export) cmd_export ;;
+    protocol) cmd_protocol "$sect" ;;
+  esac
+}
+
+main "$@"

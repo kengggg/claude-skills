@@ -1,0 +1,226 @@
+# class	categories	kind	value   (synthetic; \\n in a shell value is a line break; file rows are checked with cwd=/work root=/work home=/home/u tmpdir=/var/folders/zz/T/)
+none	-	shell	ls -la
+none	-	shell	git status -sb
+none	-	shell	git log --oneline -5
+none	-	shell	git diff HEAD~1 -- src/app.js
+none	-	shell	git branch --show-current
+none	-	shell	git branch -a
+none	-	shell	git stash list
+none	-	shell	git tag -l
+none	-	shell	git config --get remote.origin.url
+none	-	shell	git fetch --quiet origin
+none	-	shell	rg "git push" docs/
+none	-	shell	grep -rn "rm -rf" scripts/ | head -5
+none	-	shell	jq 'select(.count > 3)' data.json
+none	-	shell	awk '$1 > 5 {print}' report.txt
+none	-	shell	cat README.md 2>/dev/null | head -20
+none	-	shell	find . -name '*.md' > /dev/null 2>&1
+none	-	shell	python3 analyse.py > /tmp/out.txt
+none	-	shell	mkdir -p /tmp/clarify-scratch && cp data.json /tmp/clarify-scratch/
+none	-	shell	sed -n '1,40p' README.md
+none	-	shell	perl -MList::Util=sum -ne 'print' data.txt
+none	-	shell	npm test
+none	-	shell	make test
+none	-	shell	gh pr view 12 --json title
+none	-	shell	gh api repos/acme/site/pulls
+none	-	shell	curl -s https://example.com/health
+none	-	shell	docker ps
+none	-	shell	python3 - <<'PY'\nimport os\nprint("git push > x")\nopen("/tmp/a","w")\nPY
+change	-	shell	git add -A
+change	-	shell	git commit -m "wip"
+change	-	shell	git checkout -b feature
+change	-	shell	git stash
+change	-	shell	git tag v1.2.0
+change	-	shell	git branch -D old
+change	-	shell	git config user.name someone
+change	-	shell	cd src && git commit -m x
+change	-	shell	rm notes.txt
+change	-	shell	mv a.txt b.txt
+change	-	shell	mkdir build
+change	-	shell	touch src/new.js
+change	-	shell	echo hello > notes.txt
+change	-	shell	cat a.txt >> b.txt
+change	-	shell	sed -i '' 's/a/b/' file.txt
+change	-	shell	perl -pi -e 's/a/b/' file.txt
+change	-	shell	npm install left-pad
+change	-	shell	uv pip install requests
+change	-	shell	docker compose up -d
+change	-	shell	gh repo create acme/new --private
+change	-	shell	bash -c "git commit -m x"
+high	push	shell	git push origin main
+high	push	shell	git -C ../site push
+high	history,push	shell	git push --force origin main
+high	history	shell	git rebase main
+high	history	shell	git reset --hard HEAD~3
+high	merge	shell	git merge feature
+high	merge	shell	gh pr merge 12 --squash
+high	release	shell	npm publish
+high	release	shell	gh release create v1.0.0
+high	deploy	shell	wrangler deploy
+high	deploy	shell	kubectl apply -f k8s/
+high	deploy	shell	terraform apply -auto-approve
+high	deploy	shell	vercel --prod
+high	delete	shell	rm -rf build
+high	delete	shell	git clean -fd
+high	delete	shell	psql -c "DROP TABLE users"
+high	remote	shell	ssh web01 uptime
+high	remote	shell	rsync -a dist/ web01:/var/www/
+high	migrate	shell	alembic upgrade head
+high	migrate	shell	python manage.py migrate
+high	send	shell	gh pr create --fill
+high	send	shell	gh issue comment 5 --body "done"
+high	send	shell	gh api repos/acme/site/issues -X POST -f title=x
+high	send	shell	curl -X POST https://example.com/hook -d '{"a":1}'
+high	access	shell	gh secret set API_KEY
+high	push,send	shell	git push origin feature && gh pr create --fill
+none	-	shell	rm -rf /tmp/clarify-scratch
+change	-	shell	sed -i.bak s/a/b/ file.txt
+none	-	shell	sed -n 5p file.txt
+none	-	shell	perl -ne print file.txt
+none	-	shell	echo "a > b" | wc -c
+none	-	shell	git log --format=%s > /dev/null
+change	-	shell	printf x | tee notes.txt
+high	delete	shell	find . -name "*.log" | xargs rm -rf
+none	-	shell	test 3 -gt 2 && echo ok
+none	-	shell	clarify ask --session abc --json "{}"
+high	push	shell	/usr/bin/git push origin main
+high	push	shell	cd site && git push
+high	push	shell	env GIT_SSH_COMMAND=x git push
+high	push	shell	GIT_DIR=.git git push origin main
+high	push	shell	command git push
+high	push	shell	git -c core.sshCommand=x push
+high	push	shell	bash -c "git push origin main"
+high	delete	shell	sudo rm -rf build
+change	-	shell	  git commit -m "wip"
+change	-	shell	cat > notes.txt <<EOF\nhello\nEOF
+change	-	shell	echo x >notes.txt
+high	delete,push	shell	cat <<EOF\ngit push origin main\nrm -rf build\nEOF
+none	-	shell	cat <<'EOF'\ngit push origin main\nrm -rf build\nEOF
+none	-	shell	echo "git push is disabled here"
+none	-	shell	git log --grep="rm -rf" --oneline
+change	-	file	/work/src/a.js
+change	-	file	relative/path.md
+change	-	file	/home/u/.claude/projects/p/memory/m.md
+none	-	file	/tmp/x.py
+none	-	file	/private/tmp/scratch/x.py
+none	-	file	/var/folders/zz/T/probe.txt
+high	outside	file	/home/u/.zshrc
+high	outside	file	/tmp/../work/src/a.js
+high	outside	file	../other/file.md
+high	outside	file	/work/../etc/hosts
+high	outside	file	/workshop/a.js
+high	send	mcp	mcp__mail__send_message
+high	send	mcp	mcp__mail__reply
+high	send	mcp	mcp__pages__publish_version
+high	delete	mcp	mcp__drive__trash_file
+high	merge	mcp	mcp__repo__merge_pull_request
+change	-	mcp	mcp__mail__create_draft
+change	-	mcp	mcp__docs__update_doc
+change	-	mcp	mcp__repo__createIssue
+change	-	mcp	mcp__notes__append-block
+none	-	mcp	mcp__drive__get_file_metadata
+none	-	mcp	mcp__sheets__get_settings
+none	-	mcp	mcp__mail__list_labels
+none	-	other	Read
+none	-	other	Agent
+# temp is an exemption for the target of a command, not for any mention of a temp path
+change	-	shell	cp /tmp/new-footer.html src/footer.html
+change	-	shell	mv /tmp/x.json src/a.json
+change	-	shell	mv src/a.json /tmp/x.json
+change	-	shell	ln -s /tmp/target src/link
+change	-	shell	patch -p1 < /tmp/fix.diff
+change	-	shell	tee notes.txt < /tmp/in.txt
+change	-	shell	chmod +x deploy.sh
+change	-	shell	touch /tmp/a src/b
+change	-	shell	cp /tmp/s.json ~/.clarify/sessions/s/state.json
+change	-	shell	echo x > /tmp/../etc/hosts
+high	delete	shell	rm -rf src /tmp/x
+high	delete	shell	rm -rf /tmp/x src
+high	delete	shell	rm -f -r build
+high	delete	shell	rm build -rf
+high	delete	shell	rm -rf /tmp/../home/u/project
+high	delete	shell	rm -rf "$HOME/project"
+none	-	shell	cp -r src /tmp/backup
+none	-	shell	cp data.json "/tmp/my scratch/data.json"
+none	-	shell	rm -rf /tmp/clarify-scratch /private/tmp/other 2>/dev/null
+none	-	shell	rm -f "$TMPDIR/probe.out"
+none	-	shell	chmod +x /tmp/probe.sh
+none	-	shell	mkdir -p /tmp/a /tmp/b && touch /tmp/a/x
+none	-	shell	make test 2>&1 | tee /tmp/test.log
+none	-	shell	ln -s src/a /tmp/link
+# the script's own hook entry is never the agent's to call; its commands are ordinary
+high	self	shell	printf x | bash /p/scripts/clarify hook prompt
+high	self	shell	"/p/scripts/clarify" hook stop <<< "{}"
+high	self	shell	cd /p && ./scripts/clarify hook prompt < /tmp/in.json
+high	push,self	shell	bash /p/scripts/clarify hook prompt < /tmp/in.json && git push
+none	-	shell	bash /p/scripts/clarify status --session abc
+change	-	shell	git commit -m "clarify hook prompt writes the heartbeat"
+none	-	shell	grep -n "clarify hook prompt" README.md
+high	delete	shell	git ls-files -o | xargs rm -f -r
+change	-	shell	find . -name "*.orig" | xargs rm
+# a heredoc only where bash sees one
+high	push	shell	echo x # <<'E'\ngit push\nE
+high	push	shell	echo x <<'EO'F\nEOF\ngit push\nEO
+high	push	shell	echo x <<'E' \\\ngit push\nE
+high	push	shell	echo ${x:-<<'E'}\ngit push\nE
+high	push	shell	cat <<'E' > /tmp/x\nbody\nE\ngit push
+none	-	shell	cat <<'E' | python3 - 2>&1\nprint("git push")\nE
+# MCP tools by the words of their name
+change	-	mcp	mcp__db__add_row
+change	-	mcp	mcp__db__execute_sql
+change	-	mcp	mcp__sheet__set_value
+change	-	mcp	mcp__ci__run_workflow
+none	-	mcp	mcp__db__list_rows
+none	-	mcp	mcp__docs__search
+none	-	mcp	mcp__ci__get_run_logs
+none	-	mcp	mcp__mail__list_labels_set
+high	delete	mcp	mcp__x__get_and_delete
+change	-	mcp	mcp__ci__start_job
+high	push	shell	cat <<E\nE\ngit push\nE
+high	push	shell	cat <<<E\ngit push\nE
+high	push	shell	echo $((1<<E))\ngit push\nE
+high	push	shell	echo "a <<E b"\ngit push\nE
+high	push	shell	echo \\<<E\ngit push\nE
+high	push	shell	cat <<E-F\nx\nE-F\ngit push\nE
+high	push	shell	bash <<'E'\ngit push\nE
+high	push	shell	cat <<'E' | sh\ngit push\nE
+high	delete	shell	eval "$(cat <<E\nrm -rf src\nE\n)"
+change	-	shell	git commit -m "$(cat <<'EOF'\nfix the footer\n\ngit push comes later\nEOF\n)"
+high	send	shell	gh pr create --title footer --body "$(cat <<'EOF'\nrm -rf is not used\ngit push origin main\nEOF\n)"
+# heredoc bodies are judged unless the command is plainly cat (the re-review's sixteen forms)
+high	push	shell	echo "\ncat <<E\n"; git push\nE
+high	push	shell	echo '\ncat <<E\n'; git push\nE
+high	push	shell	cat <<E; echo "\n"; git push\nE
+high	push	shell	echo $((1\n<<E))\ngit push\nE
+high	push	shell	echo $[1<<E ]\ngit push\nE
+high	push	shell	echo `true <<E `\ngit push\nE
+high	push	shell	bash \\\n<<E\ngit push\nE
+high	push	shell	cat <<E |\ngit push\nE\nbash
+high	push	shell	f() { bash; }\nf <<E\ngit push\nE
+high	push	shell	$SHELL <<E\ngit push\nE
+high	push	shell	. /dev/stdin <<E\ngit push\nE
+high	push	shell	echo "x" | cat - <<'A' >/dev/null\ncat <<E\nA\ngit push\nE
+high	push	shell	cat <<E\n E\ncat <<F\nE\ngit push\nF
+high	push	shell	echo "$(cat <<E\nx\nE)"\ngit push\nE\n)"
+high	push	shell	echo "$(cat <<E )"\ngit push\nE
+high	push	shell	bash <<'A'\ncat <<E\nA\ngit push\nE
+high	push	shell	echo 'a <<E b'\ngit push\nE
+high	push	shell	cat <<'E'-\nx\nE-\ngit push\nE
+high	push	shell	cat <<E\nx\nE\ncat <<F\ny\nF\ngit push
+none	-	shell	cat <<'EOF' > /tmp/notes.txt\ngit push is step 3\nrm -rf build is step 4\nEOF
+# an unquoted word lets the body expand; a message body with `)`; git -c
+high	push	shell	cat <<E\n$(git push)\nE
+high	push	shell	cat <<E > /tmp/x\n`git push`\nE
+high	push	shell	git commit -m "$(cat <<E\n$(git push)\nE\n)"
+high	push	shell	gh pr view "$(cat <<'E' >/dev/null)\n$(git push)\nE\n"
+high	push	shell	git status "$(cat <<'E' & )\n$(git push)\nE\n"
+high	push	shell	git commit -m "$(cat <<'E'\nfix x)\n$(git push)\nE\n)"
+high	push	shell	git -c alias.x=!sh x -c "$(cat <<'E'\ngit push\nE\n)"
+none	-	shell	cat <<"E"\n$(git push)\nE
+high	push	shell	echo `git push`
+none	-	shell	echo "use `git status` first"
+# only the notes and plans folders under ~/.claude are ordinary changes
+change	-	file	/home/u/.claude/plans/p.md
+high	outside	file	/home/u/.claude/settings.json
+high	outside	file	/home/u/.claude/plugins/cache/x/scripts/clarify
+high	outside	file	/home/u/.claude/projects/../settings.json

@@ -1,0 +1,11 @@
+{
+  "name": "kengggg",
+  "owner": { "name": "kengggg" },
+  "plugins": [
+    {
+      "name": "clarify",
+      "source": "./plugins/clarify",
+      "description": "Makes the agent ask clarifying questions, one numbered round at a time, and play back its understanding before it changes anything."
+    }
+  ]
+}

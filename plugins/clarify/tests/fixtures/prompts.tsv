@@ -1,0 +1,86 @@
+# trigger	mode	flags	release	reask	prompt   (synthetic; \n in the prompt column is a line break; mode and flags are checked only when trigger is yes)
+yes	gate	-	no	no	ask me questions to clarify
+yes	gate	-	no	no	Add a footer note to the home page. ask me questions to clarify
+yes	gate	-	no	no	ask me questions to clarify before you change the greeting text
+yes	gate	-	no	no	Rename the helper module.\nask me questions to clarify.
+yes	gate	-	no	no	ASK ME QUESTIONS TO CLARIFY
+yes	gate	-	no	no	Ask Me Questions To Clarify, then tidy the README
+yes	gate	-	no	no	ask me to clarify
+yes	gate	-	no	no	ask me question to clarify
+yes	gate	-	no	no	ask me questions for clarification
+yes	gate	-	no	no	ask me questions if you still need clarifications
+yes	gate	-	no	no	ask me questiosn to clarify
+yes	gate	-	no	no	ask me qeustions to clarify
+yes	gate	-	no	no	ask me questionst to clarify
+yes	gate	-	no	no	ask me question to clafiry
+yes	gate	-	no	no	ask me   questions    to clarify
+yes	gate	-	no	no	please review the layout plan and ask me questions to clarify the open points
+yes	gate	-	no	no	ช่วยปรับข้อความในหน้าแรกให้หน่อย ask me questions to clarify
+yes	gate	-	no	no	ask me questions to clarify ก่อนเริ่มงาน
+yes	gate	-	no	no	แก้หน้าแรกีask me questions to clarify
+yes	gate	-	no	no	fix the broken link on the about page. ask me questions to clarify. the tests are in ./tests.
+yes	gate	-	no	no	ask me questions to clarify before you touch the config
+yes	gate	-	no	no	Here is the log:\n```\nerror: build failed\n```\nask me questions to clarify
+yes	gate	-	no	no	the docs mention `npm test`; update them and ask me questions to clarify
+yes	gate	-	no	no	ask me the questions you have to clarify
+yes	gate	-	no	no	ask me anything you need to clarify
+yes	gate	-	no	no	ask me some clarifying questions first
+yes	gate	-	no	no	1. a\n2. b+c\n3. keep the old name\nask me questions to clarify
+yes	gate	-	no	no	we talked yesterday. Ask me questions to clarify the migration order
+yes	gate	-	no	no	ask me questions
+yes	gate	-	no	no	Ask me some questions about the color palette
+yes	gate	-	no	no	ask me questions to clarify!
+yes	gate	-	no	no	(ask me questions to clarify)
+yes	gate	-	no	no	"ask me questions to clarify"
+yes	gate	-	no	no	stop and ask me questions to clarify
+yes	gate	-	no	no	don't guess. ask me questions to clarify
+yes	gate	-	no	no	never mind the old plan. please ask me questions to clarify
+yes	gate	-	no	yes	ask me questions again to clarify
+yes	gate	-	no	yes	ask me the questions again
+yes	gate	-	no	yes	ask me question again
+yes	gate	advance_go	no	no	ask me questions to clarify or proceed if no questions
+yes	gate	advance_go	no	no	ask me questions if you have ones, proceed if you have none
+yes	gate	advance_go	no	no	ask me questions to clarify, if not, please proceed
+yes	gate	advance_go	no	no	update the changelog and push the branch without waiting. ask me questions to clarify
+yes	gate	advance_go	no	no	ask me questions to clarify, go ahead if nothing is unclear
+yes	gate	advance_go	no	no	ask me questions to clarify or proceed
+yes	gate	more	no	no	ask me more questions to clarify
+yes	gate	advance_go,more	no	no	good answers so far. ask me more questions to clarify or proceed if none
+yes	gate	teach	no	no	i'm new to this, ask me questions to clarify
+yes	gate	teach	no	no	ask me questions to clarify and give me a hint for each
+yes	gate	teach	no	no	I have zero knowledge of build tools. ask me questions to clarify
+yes	gate	teach	no	no	I'm not a backend person, ask me questions to clarify
+yes	gate	teach	no	no	educate me as we go. ask me questions to clarify
+yes	interview	-	no	no	interview me
+yes	interview	-	no	no	interview me about the requirements for the reading list page
+yes	interview	-	no	no	ask me each open question one by one
+yes	interview	-	no	no	ask me step by step
+yes	interview	teach	no	no	Interview me, I'm new to this
+yes	interview	teach	no	no	let's design the signup form. interview me one by one and give hints
+yes	interview	advance_go	no	no	interview me or proceed if nothing is open
+no	-	-	no	no	don't ask me questions, just do it
+no	-	-	no	no	no need to ask me questions to clarify, go ahead
+no	-	-	no	no	if you ask me, run it again
+no	-	-	no	no	please ask me for the password later
+no	-	-	no	no	he will ask me tomorrow
+no	-	-	no	no	the questions were clarified yesterday
+no	-	-	no	no	explain how `ask me questions to clarify` is detected
+no	-	-	no	no	```\nask me questions to clarify\n```\nwhat does this text do
+no	-	-	no	no	do not ask me questions to clarify this time
+no	-	-	no	no	never ask me questions to clarify again
+no	-	-	no	no	stop ask me questions
+no	-	-	no	no	ช่วยแก้ไฟล์นี้เลย don't ask me questions to clarify
+no	-	-	no	no	can you ask the team questions to clarify?
+no	-	-	no	no	what questions do you have for me?
+no	-	-	no	no	clarify the README wording
+no	-	-	no	no	proceed if the tests pass
+no	-	-	no	no	again, the questions were fine
+no	-	-	no	no	what does `clarify off` do
+no	-	-	yes	no	clarify off
+no	-	-	yes	no	Clarify Off
+no	-	-	yes	no	skip the questions and just do it
+no	-	-	yes	no	stop asking, go with your best guess
+no	-	-	no	yes	list the questions again
+no	-	-	no	yes	show me the open questions again
+no	-	-	no	yes	repeat your questions again please
+no	-	-	no	yes	give me the list of questions again

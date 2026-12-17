@@ -1,0 +1,44 @@
+name: clarify tests
+on:
+  push:
+    paths:
+      - plugins/clarify/**
+      - .claude-plugin/**
+      - .github/workflows/clarify-tests.yml
+      - README.md
+  pull_request:
+    paths:
+      - plugins/clarify/**
+      - .claude-plugin/**
+      - .github/workflows/clarify-tests.yml
+      - README.md
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: bash plugins/clarify/tests/run.sh
+      - name: Tests on the bash 3.2 that macOS ships
+        if: runner.os == 'macOS'
+        run: /bin/bash plugins/clarify/tests/run.sh
+
+  # jq 1.6 is the oldest jq the plugin supports; Debian bookworm ships it.
+  jq-1-6:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Install jq and git
+        run: apt-get update -qq && apt-get install -y -qq jq git
+      - uses: actions/checkout@v4
+      - name: jq version
+        run: |
+          jq --version
+          jq --version | grep -qx 'jq-1.6'
+      - name: Tests with jq 1.6
+        run: bash plugins/clarify/tests/run.sh
