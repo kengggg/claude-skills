@@ -118,7 +118,7 @@ Three hooks run on your machine, as one script: one on your prompt, one before t
   - `access` covers only `gh secret`, `gh auth`, `aws iam` and `gcloud iam`.
   - `spend` can be declared in a playback, but nothing detects it.
 - The plugin's own hook entry, at any time during a cycle. Running `clarify hook ...` from a Bash command is refused, so the agent cannot feed the gate made-up hook input.
-- Ending a turn too early (the Stop hook). While questions are due, it refuses to let the agent end its turn without the question block, and after a playback without the playback block. The refusal carries the block for the agent to end its message with (or, for a block over 8,000 characters, the exact command that prints it). It refuses at most twice per turn; after that it lets the turn end and logs it. It also lets a turn end while a background task is running, before the questions.
+- Ending a turn too early (the Stop hook). While questions are due, it refuses to let the agent end its turn without the question block, and after a playback without the playback block. The refusal carries the block for the agent to end its message with (or, for a block over 8,000 characters or one that holds the words "No such file" or "can't open", the exact command that prints it). It refuses at most twice per turn; after that it lets the turn end and logs it. It also lets a turn end while a background task is running, before the questions.
 
 ## A guardrail, not a sandbox
 
@@ -194,6 +194,18 @@ Facts taken from the Claude Code documentation and not run by us (documented, no
 | The session id survives `/compact` | owner check: interactive session, start a cycle, run `/compact`, then `clarify status` | not checked yet |
 | A prompt with pasted text or an image keeps the phrase | owner check: paste a long text, type the phrase after it, send | not checked yet |
 | A marketplace install fires the hooks on the first prompt | owner check: install from the marketplace, new session, send the phrase, then `clarify doctor` | not checked yet |
+
+### Live scenarios
+
+`tests/live.sh` drives seven scenarios through `claude -p` (vague, push, named, nothing, interview, release, askback) and checks the state sequence, the blocks in the replies, the work tree and the trace. Each run is a fresh project. Results on 2026-12-17, Claude Code 2.1.351, macOS:
+
+| Build | Model | Runs | Passed | Cost | Failures |
+|---|---|---|---|---|---|
+| this one | haiku | 21 (3 per scenario) | 20 | 0.56 USD | `interview`, once: the agent asked about one topic, the scripted replies answered other topics, and once the question had been shown twice it played back with the recommended option instead of asking a third question, then made the low-risk change |
+| earlier (the Stop refusal did not yet carry the block) | haiku | 21 (3 per scenario) | 18 | 0.63 USD | `nothing`, once: asked a question; `release` and `askback`, once each: the Stop hook gave up after two refusals |
+| earlier (as above) | the default model of that Claude Code | 6 (`vague` and `push`, 3 each) | 3 | 9.27 USD | `vague`, 3 of 3: the right state sequence, but the first turn went past the 0.50 USD per-turn cap; the other five scenarios were not run (about 1.3 to 1.8 USD a run) |
+
+The plan asked for every scenario to pass three times on both models. That has not happened yet.
 
 ## Licence
 
