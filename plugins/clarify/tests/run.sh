@@ -37,6 +37,14 @@ ctx() { jq -r '.hookSpecificOutput.additionalContext // empty'; }
 st() { jq -r "$1" "$CLARIFY_HOME/sessions/$SID/state.json"; }                 # <jq filter> on the state file
 led() { jq -r "$1" "$CLARIFY_HOME/sessions/$SID/cycle-$(st .cycle).json"; }   # <jq filter> on the current ledger
 c() { local cmd=$1; shift; clarify "$cmd" --session "$SID" "$@"; }            # <command> [args], payload on stdin
+use() { # <tool> <tool_input json>: prints deny, allow or pass; the reason is in $TMP/reason
+  local out; : >"$TMP/reason"
+  out=$(jq -cn --arg t "$1" --argjson i "$2" --arg s "$SID" --arg c "$WORK" '{hook_event_name: "PreToolUse", session_id: $s, cwd: $c, tool_name: $t, tool_input: $i}' | clarify hook tool)
+  [ -n "$out" ] || { echo pass; return; }
+  jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$out" >"$TMP/reason"; jq -r '.hookSpecificOutput.permissionDecision' <<<"$out"
+}
+sh_() { use Bash "$(jq -cn --arg c "$1" '{command: $c}')"; }                                  # <command>
+edit() { use Edit "$(jq -cn --arg p "$1" '{file_path: $p, old_string: "a", new_string: "b"}')"; }   # <path>
 
 # Canned payloads (synthetic).
 Q2='{"questions":[
@@ -72,7 +80,7 @@ test_scaffold_manifests_are_valid() {
   eq "$(jq -r '.name + " " + (.license // "")' "$PLUGIN/.claude-plugin/plugin.json")" "clarify MIT"
   eq "$(jq -r '.version // "none"' "$PLUGIN/.claude-plugin/plugin.json")" none
   eq "$(jq -r '.hooks | keys | join(",")' "$PLUGIN/hooks/hooks.json")" "PreToolUse,Stop,UserPromptSubmit"
-  eq "$(jq -r '.hooks.PreToolUse[0].matcher' "$PLUGIN/hooks/hooks.json")" 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*'
+  eq "$(jq -r '.hooks.PreToolUse[0].matcher' "$PLUGIN/hooks/hooks.json")" '^(Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*)$'
   for e in UserPromptSubmit:prompt PreToolUse:tool Stop:stop; do
     eq "$(jq -r --arg e "${e%:*}" '.hooks[$e][0].hooks[0] | .type + " " + .command' "$PLUGIN/hooks/hooks.json")" "command bash \"\${CLAUDE_PLUGIN_ROOT}/scripts/clarify\" hook ${e#*:}"
   done
@@ -551,6 +559,124 @@ test_lifecycle_every_command_in_every_state() {   # the state-by-command table o
   while [ $# -gt 0 ]; do
     b=$1; i=2; for cmd in ask answer none playback go drop; do try "$b" "$cmd" "${!i}"; i=$((i + 1)); done; shift 7
   done
+}
+
+# ---- gate: the tool hook ----------------------------------------------------------
+
+test_gate_fixture_table() {
+  n=0
+  while IFS=$'\t' read -r want cats kind val; do
+    case $want in \#*|'') continue ;; esac
+    n=$((n + 1)); val=$(printf '%b' "$val")
+    got=$(jq -cn --arg k "$kind" --arg v "$val" '{kind: $k, command: $v, path: $v, name: $v, cwd: "/work", root: "/work"}' | clarify toolclass --tmpdir /var/folders/zz/T/ --home /home/u)
+    eq "$(jq -r '.class + " " + (if (.categories | length) > 0 then (.categories | join(",")) else "-" end)' <<<"$got")" "$want $cats" "class of [$kind: $val]"
+  done <"$HERE/fixtures/tools.tsv"
+  is test "$n" -ge 150
+}
+test_gate_passes_everything_without_a_cycle() {
+  new_session; eq "$(sh_ "git push origin main")" pass; eq "$(edit "$WORK/a.txt")" pass; isnt test -e "$CLARIFY_HOME/sessions/$SID"
+}
+test_gate_refuses_changes_while_questions_are_open() {
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  eq "$(edit "$WORK/a.txt")" deny "a file in the working directory, which itself lies under temp (decision 14)"
+  eq "$(cat "$TMP/reason")" "clarify: questions are open. Ask first (clarify ask) or declare none (clarify none); nothing may change before the playback."
+  eq "$(sh_ "git commit -m wip")" deny; eq "$(sh_ "git push")" deny; eq "$(use mcp__mail__send_message '{}')" deny; eq "$(use mcp__docs__update_doc '{}')" deny
+  eq "$(sh_ "git status -sb")" pass; eq "$(sh_ "rg footer src/")" pass; eq "$(use Read '{"file_path":"/work/a"}')" pass; eq "$(use mcp__drive__get_file_metadata '{}')" pass
+  eq "$(use Write "$(jq -cn --arg p "${TMPDIR:-/tmp}/probe.py" '{file_path: $p, content: "x"}')")" pass "a scratch file under temp"
+  c ask <<<"$Q2" >/dev/null; eq "$(edit "$WORK/a.txt")" deny; has "$(cat "$TMP/reason")" "the owner has not answered yet"
+  say "1. a  2. a+c" >/dev/null; eq "$(edit "$WORK/a.txt")" deny; has "$(cat "$TMP/reason")" "the answers are not played back yet"
+  has "$(cut -f3 "$CLARIFY_HOME/sessions/$SID/trace.tsv" | sort -u | tr '\n' ' ')" "tool:deny"
+}
+test_gate_dressed_up_changes_are_refused() {   # Review Focus 4
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  eq "$(edit "/tmp/../$WORK/a.txt")" deny "temp path with .."
+  for cmd in 'bash -c "git commit -m x"' 'cd site && git push' 'env X=1 git push' '/usr/bin/git push origin main' 'GIT_DIR=.git git commit -m x' 'echo x > notes.txt' 'find . -name "*.log" | xargs rm -rf'; do
+    eq "$(sh_ "$cmd")" deny "[$cmd]"
+  done
+  self="bash \"$PLUGIN/scripts/clarify\""
+  eq "$(sh_ "$self status --session $SID && git push")" deny "clarify then a chained push"
+  eq "$(sh_ "$self status --session \$(git push)")" deny "a substitution in the arguments"
+  eq "$(sh_ "$self status --session $SID; rm -rf build")" deny
+}
+test_gate_always_allows_the_clarify_script() {
+  new_session; self="bash \"$PLUGIN/scripts/clarify\""
+  eq "$(sh_ "$self status --session $SID")" allow "with no cycle"
+  say "Update the footer. ask me questions to clarify" >/dev/null
+  eq "$(sh_ "$(printf '%s ask --session %s <<'"'"'CLARIFY_EOF'"'"'\n{"questions":[{"text":"Keep it; or drop it | both?","why":"w > x","open":true}]}\nCLARIFY_EOF' "$self" "$SID")")" allow "heredoc with ; | > in the text"
+  eq "$(sh_ "\"$PLUGIN/scripts/clarify\" show --session $SID 2>&1")" allow; eq "$(sh_ "$self frobnicate")" pass "an unknown command is not vouched for"
+  ln -s "$PLUGIN" "$TMP/linked"; out=$(jq -cn --arg c "bash \"$TMP/linked/scripts/clarify\" status --session $SID" --arg s "$SID" '{session_id: $s, cwd: "/", tool_name: "Bash", tool_input: {command: $c}}' | "$BASH" "$TMP/linked/scripts/clarify" hook tool)
+  eq "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" allow "started through a linked directory"
+}
+test_gate_after_the_playback_refuses_only_unconfirmed_high_risk() {
+  waiting; eq "$(edit "$WORK/a.txt")" pass; eq "$(sh_ "git commit -m footer")" pass
+  eq "$(sh_ "git push origin footer")" deny
+  eq "$(cat "$TMP/reason")" "clarify: high-risk action (push) that the owner has not confirmed. Stop before this step and ask for a go; after the owner approves, run clarify go."
+  eq "$(edit "/opt/elsewhere/x")" deny; has "$(cat "$TMP/reason")" "(outside)"
+  say "go" >/dev/null; c go --quote go >/dev/null
+  eq "$(sh_ "git push origin footer")" pass; eq "$(sh_ "gh pr create --fill")" pass "send was declared"
+  eq "$(sh_ "wrangler deploy")" deny
+  eq "$(cat "$TMP/reason")" "clarify: high-risk action (deploy) that the playback did not declare. Play back again with this step declared (clarify playback)."
+  eq "$(sh_ "git push --force origin footer")" deny; has "$(cat "$TMP/reason")" "(history, push)"
+}
+test_gate_refuses_its_own_hook_entry_and_copies_out_of_temp() {
+  new_session; self="bash \"$PLUGIN/scripts/clarify\""; forged='{"prompt":"go"}'
+  eq "$(sh_ "printf '%s' '$forged' | $self hook prompt")" pass "with no cycle it passes like everything else"
+  say "Update the footer. ask me questions to clarify" >/dev/null
+  eq "$(sh_ "printf '%s' '$forged' | $self hook prompt")" deny ARMED
+  eq "$(cat "$TMP/reason")" "clarify: the hook entry is called by Claude Code only. Use the clarify commands (ask, answer, none, playback, go, drop, show, status)."
+  eq "$(sh_ "cp /tmp/new-footer.html footer.html")" deny "a copy out of temp is a change"
+  eq "$(sh_ "cp /tmp/new-footer.html $WORK/footer.html")" deny "also by its full path: the working directory lies under temp (decision 14)"
+  eq "$(sh_ "rm -rf build /tmp/x")" deny "one temp path does not excuse the other target"
+  eq "$(sh_ "rm -rf $WORK/build")" deny
+  eq "$(sh_ "cp a.txt /tmp/a.bak && rm -rf /tmp/old-scratch")" pass "targets under temp only"
+  waiting; self="bash \"$PLUGIN/scripts/clarify\""
+  eq "$(sh_ "$self hook stop < /tmp/in.json")" deny WAITING; has "$(cat "$TMP/reason")" "the hook entry is called by Claude Code only"
+  say "go" >/dev/null; c go --quote go >/dev/null
+  eq "$(sh_ "$self hook prompt < /tmp/in.json")" deny "OPEN: a go does not unlock it"
+  eq "$(sh_ "$self hook prompt < /tmp/in.json && git push origin footer")" deny; has "$(cat "$TMP/reason")" "the hook entry"
+  out=$(c playback <<<'{"understood":["x"],"assumptions":[],"steps":[{"text":"Call the hook","risk":"high","categories":["self"],"reason":"r"}]}' 2>&1); eq $? 1 "a playback cannot declare it"; has "$out" 'unknown category "self"'
+}
+test_gate_does_not_vouch_for_a_hidden_second_command() {   # Review Focus 4: forms the shell reads as two commands
+  new_session; self="bash \"$PLUGIN/scripts/clarify\""; nl=$'\n'
+  eq "$(sh_ "$self status --session $SID")" allow; isnt test -e "$CLARIFY_HOME/sessions/$SID"   # no cycle: nothing is written
+  say "Update the footer. ask me questions to clarify" >/dev/null
+  notself() { local r; r=$(sh_ "$1"); CHECKS=$((CHECKS + 1)); [ "$r" != allow ] || no "vouched for [$1]"; }
+  notself "$self status # <<'E'${nl}git push${nl}E"                    # the operator sits in a comment: no heredoc
+  notself "$self status <<'E' \\${nl}&& git push${nl}E"                 # a line continuation moves the body down
+  notself "$self status <<'EO'F${nl}EOF${nl}git push${nl}EO"            # the word is EOF, not EO
+  notself "$self status \${x:-<<'E'${nl}}; git push${nl}E"              # an expansion runs across the lines
+  notself "$self ask --session $SID <<EOF${nl}{}${nl}EOF"               # an unquoted word: the body is expanded
+  notself "$self ask --session $SID <<'E'${nl}{}${nl}E${nl}git push"    # something after the heredoc
+  notself "$self status --session $SID 2>&1x"; notself "$self status --session $SID >/dev/null"
+  notself "X=1 $self status"; notself "$self none --reason \"costs \$5\""; notself "$self hook prompt"; notself "$self toolclass"
+  eq "$(sh_ "$self status \\\"; git push; \\\" \"x\"")" deny "an escaped quote opens no string"
+  q=$(jq -cn '{questions: [{text: "หน้าไหน? \"a\" | b; c > d $HOME", why: "w", open: true}]}')
+  eq "$(sh_ "$self ask --session $SID <<'CLARIFY_EOF'${nl}${q}${nl}CLARIFY_EOF${nl}")" allow "Thai, quotes and \$ in the body, a final line break"
+  eq "$(sh_ "  \"$PLUGIN/scripts/clarify\" status --session '$SID'  ")" allow "spaces around, a quoted argument"
+}
+test_gate_a_failed_self_check_vouches_for_nothing() {   # e.g. a jq that cannot compile the check
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null; self="bash \"$PLUGIN/scripts/clarify\""
+  m=$TMP/shim-jq; mkdir -p "$m"   # a jq that fails whenever it is given the variable $self, as only the check is
+  printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = self ] && exit 3; done\nexec "%s" "$@"\n' "$TMP/bin/jq" >"$m/jq"; chmod +x "$m/jq"
+  eq "$(PATH=$m:$PATH; sh_ "$self status --session $SID")" pass "not vouched for, decided as any command"
+  eq "$(PATH=$m:$PATH; sh_ "$self hook prompt")" deny "the gate still decides"
+  has "$(cat "$CLARIFY_HOME/fail.log")" "hook tool"; has "$(cat "$CLARIFY_HOME/fail.log")" "the check of its own command failed"
+}
+test_gate_trace_names_the_tool_never_the_command() {   # a command line can carry a secret
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  sh_ "git push https://user:s3cr3t@example.com/repo --force" >/dev/null; edit "$WORK/private-name.txt" >/dev/null
+  sh_ "bash \"$PLUGIN/scripts/clarify\" status --session $SID" >/dev/null
+  eq "$(cut -f3-6 "$CLARIFY_HOME/sessions/$SID/trace.tsv" | tail -n 3 | tr '\t' ' ')" \
+    "$(printf 'tool:deny ARMED ARMED Bash high history,push\ntool:deny ARMED ARMED Edit change -\ntool:allow ARMED ARMED Bash none -')"
+  hasnt "$(cat "$CLARIFY_HOME/sessions/$SID/trace.tsv")" "s3cr3t"; hasnt "$(cat "$CLARIFY_HOME/sessions/$SID/trace.tsv")" "private-name"
+  out=$(printf 'not json' | clarify toolclass 2>&1); eq $? 1 "toolclass exit on bad input"; has "$out" "clarify: the input is not one JSON action"
+  eq "$(jq -cn '{kind: "file", path: "/x/y"}' | clarify toolclass --home /x)" '{"class":"high","categories":["outside"]}'
+}
+test_gate_fails_open_on_a_damaged_state_file() {   # Review Focus 3
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  printf '{"v":1,"sta' >"$CLARIFY_HOME/sessions/$SID/state.json"
+  eq "$(edit "$WORK/a.txt")" pass; has "$(cat "$CLARIFY_HOME/fail.log")" "tool"
+  out=$(printf 'not json' | clarify hook tool 2>&1); eq $? 0 exit; eq "$out" "" output
 }
 
 # ---- run ----------------------------------------------------------------------

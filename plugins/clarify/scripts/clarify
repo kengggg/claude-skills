@@ -40,6 +40,190 @@ JQ
 # Reads a prompt on stdin, prints the classification as one JSON object.
 classify_prompt() { jq -Rs "$T_CLASSIFY"; }
 
+IFS= read -r -d '' T_TOOLCLASS <<'JQ' || true
+# clarify tool table.  input: one normalised action (the hook adapter builds it from the tool call):
+#   {kind:"shell", command, cwd, root}  |  {kind:"file", path, cwd, root}  |  {kind:"mcp", name}  |  {kind:"other"}
+# args: $tmpdir (TMPDIR or ""), $home (HOME or "").
+# output: {class:"none"|"change"|"high", categories:[...]}   categories only when class is "high".
+# The category "self" (the script's own hook entry) is not one of the twelve a playback can declare.
+# A deny-list guardrail, not a sandbox. Uses only jq 1.6 functions.
+def temp: "(?:/tmp/|/private/tmp/|/var/folders/|/private/var/folders/)";
+def seg: "[^\\n;&|]*";
+# A temp path as one argument; "harmless" is a redirect that writes nothing; a command that changes files is
+# "nothing" only when every target is under temp: all arguments, at least one (all_temp), or the last one (last_temp).
+def tdir: "(?:" + temp + "|\\$\\{?TMPDIR\\}?/)";
+def tpath: "(?:\"" + tdir + "[^\"\\n]*\"|'" + temp + "[^'\\n]*'|" + tdir + "[^\\s;&|\"']*)";
+def harmless: "(?:[0-9]?>{1,2}\\s*/dev/null|[0-9]?>&[0-9])";
+def cmd_end: "(?=$|[;&|\\n)])";
+def all_temp: "(?:\\s*(?:-[^\\s;&|]*|" + harmless + "))*\\s*" + tpath + "(?:\\s*(?:-[^\\s;&|]*|" + tpath + "|" + harmless + "))*\\s*" + cmd_end;
+def last_temp: "(?:" + seg + "\\s)?" + tpath + "\\s*(?:" + harmless + "\\s*)*" + cmd_end;
+def cs: "(?:^\\s*|[;&|(){}]\\s*|\\n\\s*|\\b(?:sudo|env|time|nohup|xargs|exec|then|do|else|eval|command|builtin)\\s+(?:-\\S+\\s+)*|-c\\s+[\"']\\s*)(?:\\w+=\\S*\\s+)*(?:[^\\s;&|\"']*/)?";
+def git: cs + "git\\s+(?:-C\\s+\\S+\\s+|-c\\s+\\S+\\s+|--no-pager\\s+)*";
+def strip_heredocs: gsub("<<-?\\s*['\"]?(?<w>[A-Za-z_][A-Za-z0-9_]*)['\"]?[^\\n]*\\n[\\s\\S]*?\\n\\s*\\k<w>(?=\\n|$)"; " ");
+def strip_quotes: gsub("'[^']*'"; "''") | gsub("\"(?:[^\"\\\\]|\\\\.)*\""; "\"\"");
+def high_table: [
+  {cat:"history", re:(git + "push\\b" + seg + "\\s(?:--force(?:-with-lease)?\\b|-f\\b|\\+\\S)")},
+  {cat:"history", re:(git + "(?:rebase|filter-branch|filter-repo)\\b")},
+  {cat:"history", re:(git + "reset\\s+" + seg + "--hard\\b")},
+  {cat:"push",    re:(git + "push\\b")},
+  {cat:"merge",   re:(git + "merge\\b(?!\\s+--abort)")},
+  {cat:"merge",   re:(cs + "gh\\s+pr\\s+merge\\b")},
+  {cat:"release", re:(cs + "gh\\s+release\\s+(?:create|edit|delete|upload)\\b")},
+  {cat:"release", re:(cs + "(?:npm|pnpm|yarn|bun)\\s+publish\\b")},
+  {cat:"release", re:(cs + "(?:cargo\\s+publish|twine\\s+upload|gem\\s+push)\\b")},
+  {cat:"deploy",  re:(cs + "wrangler\\s+(?:deploy|publish|pages\\s+deploy|rollback)\\b")},
+  {cat:"deploy",  re:(cs + "kubectl\\s+(?:apply|delete|rollout|scale|patch|replace|set)\\b")},
+  {cat:"deploy",  re:(cs + "helm\\s+(?:install|upgrade|uninstall|rollback)\\b")},
+  {cat:"deploy",  re:(cs + "terraform\\s+(?:apply|destroy)\\b")},
+  {cat:"deploy",  re:(cs + "(?:vercel|netlify|fly|flyctl|firebase|serverless|sls)\\s+" + seg + "(?:\\bdeploy\\b|--prod\\b)")},
+  {cat:"deploy",  re:(cs + "docker\\s+(?:compose\\s+)?push\\b")},
+  {cat:"deploy",  re:(cs + "gcloud\\s+" + seg + "\\bdeploy\\b")},
+  {cat:"delete",  re:(cs + "rm\\s+(?!" + all_temp + ")(?=" + seg + "(?<=\\s)(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=\\s|$|[;&|)]))")},
+  {cat:"delete",  re:(git + "clean\\s+" + seg + "-[a-zA-Z]*f")},
+  {cat:"delete",  re:"(?i)\\b(?:drop|truncate)\\s+(?:table|database|schema)\\b"},
+  {cat:"delete",  re:(cs + "dropdb\\b")},
+  {cat:"remote",  re:(cs + "(?:ssh|scp|sftp|rsync)\\s")},
+  {cat:"migrate", re:(cs + "(?:alembic\\s+(?:upgrade|downgrade)|prisma\\s+migrate\\s+(?:deploy|dev|reset)|(?:rails|rake)\\s+db:migrate|flyway\\s+migrate|dbmate\\s+(?:up|migrate)|knex\\s+migrate:)")},
+  {cat:"migrate", re:(cs + "(?:python3?|uv\\s+run)\\s+\\S*manage\\.py\\s+migrate\\b")},
+  {cat:"send",    re:(cs + "gh\\s+(?:pr|issue)\\s+(?:create|comment|close|reopen|edit|review|ready)\\b")},
+  {cat:"send",    re:(cs + "gh\\s+api\\b" + seg + "(?:-X|--method)\\s*(?:POST|PUT|PATCH|DELETE)\\b")},
+  {cat:"send",    re:(cs + "curl\\b" + seg + "(?:(?:-X|--request)\\s*(?:POST|PUT|PATCH|DELETE)\\b|\\s(?:-d|--data(?:-\\w+)?|-F|--form(?:-string)?|-T|--upload-file)\\b)")},
+  {cat:"send",    re:(cs + "(?:mail|sendmail|mutt)\\s")},
+  {cat:"access",  re:(cs + "gh\\s+secret\\s+(?:set|delete|remove)\\b")},
+  {cat:"access",  re:(cs + "gh\\s+auth\\s+(?:login|logout|refresh|setup-git)\\b")},
+  {cat:"access",  re:(cs + "(?:aws|gcloud)\\s+iam\\b")},
+  {cat:"self",    re:(cs + "(?:(?:ba|z|da|k)?sh\\s+(?:-[^\\s;&|]*\\s+)*)?[\"']?(?:[^\\s;&|\"']*/)?clarify[\"']?\\s+hook\\s+(?:prompt|tool|stop)\\b")}
+];
+def change_table: [
+  (git + "(?:add|commit|checkout|switch|restore|reset|cherry-pick|revert|apply|am|mv|rm|init|clone|pull)\\b"),
+  (git + "stash\\b(?!\\s+(?:list|show)\\b)"),
+  (git + "tag\\s+(?!-l\\b|--list\\b)\\S"),
+  (git + "branch\\s+(?:-[dDmMcC]\\b|--delete\\b|--move\\b|--copy\\b|(?!-)\\S)"),
+  (git + "remote\\s+(?:add|remove|rm|rename|set-url)\\b"),
+  (git + "worktree\\s+(?:add|remove|move|prune)\\b"),
+  (git + "submodule\\s+(?:add|update|init|deinit)\\b"),
+  (git + "config\\s+(?!--get\\b|--get-all\\b|--list\\b|-l\\b)\\S"),
+  (cs + "(?:rm|mv|mkdir|rmdir|touch|truncate|tee|dd|patch)(?:\\s+(?!" + all_temp + ")|" + cmd_end + ")"),
+  (cs + "(?:cp|ln|install|chmod|chown)\\s+(?!" + last_temp + ")"),
+  (cs + "sed\\b" + seg + "(?:\\s-[nEr]*i[nEr]*(?:\\.\\w+)?(?=\\s|$|')|--in-place)"),
+  (cs + "perl\\b" + seg + "\\s-[pnle0]*i[pnle0]*(?:\\.\\w+)?(?=\\s|$|')"),
+  (cs + "(?:npm|pnpm|yarn|bun)\\s+(?:install|i|add|remove|uninstall|update|upgrade|ci|link)\\b"),
+  (cs + "(?:pip3?|uv)\\s+(?:pip\\s+)?(?:install|uninstall|sync|add|remove)\\b"),
+  (cs + "brew\\s+(?:install|uninstall|upgrade|reinstall)\\b"),
+  (cs + "(?:apt|apt-get|dnf|yum)\\s+(?:install|remove|upgrade)\\b"),
+  (cs + "cargo\\s+(?:install|add|remove)\\b"),
+  (cs + "go\\s+(?:install|get|mod\\s+tidy)\\b"),
+  (cs + "gem\\s+install\\b"),
+  (cs + "docker\\s+(?:run|build|rm|rmi|stop|start|restart|kill|exec|pull|compose\\s+(?:up|down|build|rm|restart|stop|start|run|exec|pull))\\b"),
+  (cs + "gh\\s+(?:repo\\s+(?:create|delete|fork|rename|sync|clone|edit)|workflow\\s+(?:run|enable|disable)|run\\s+(?:rerun|cancel|delete)|label\\s+(?:create|delete|edit)|gist\\s+(?:create|delete|edit))\\b")
+];
+def redirect: "(?<![0-9&<>|=-])>{1,2}(?![&>])\\s*(?!/dev/null|" + temp + "|\"?\\$\\{?TMPDIR)\\S";
+# As for a file: a path inside the working directory is not a temp path, even when that directory lies under temp.
+def bash_class:
+  [(.cwd // ""), (.root // "")] as $dirs
+  | (.command // "") | strip_heredocs
+  | reduce ($dirs[] | select(length > 1)) as $d (.; split($d) | join("/workdir"))
+  | gsub(temp + "(?=(?:[^\\s;&|\"']*/)?\\.\\.(?:[/\\s\"';&|)]|$))"; "/dotdot/") as $c
+  | [ high_table[] | select(. as $r | $c | test($r.re)) | .cat ] | unique as $cats
+  | if ($cats | length) > 0 then {class:"high", categories:$cats}
+    elif any(change_table[]; . as $r | $c | test($r)) or ($c | strip_quotes | test(redirect))
+    then {class:"change", categories:[]}
+    else {class:"none", categories:[]} end;
+def traversal: test("(^|/)\\.\\.(/|$)");
+def is_temp: test("^" + temp) or ($tmpdir != "" and startswith($tmpdir));
+# Order matters: a path inside the working directory is a change even when that directory lies under temp
+# (a project checked out under /tmp must not slip through the scratch-file exemption).
+def file_class:
+  (.path // "") as $p | [(.cwd // ""), (.root // "")] as $dirs
+  | if ($p | traversal) then {class:"high", categories:["outside"]}
+    elif any($dirs[]; . as $d | $d != "" and ($p | startswith($d + "/"))) then {class:"change", categories:[]}
+    elif ($p | is_temp) then {class:"none", categories:[]}
+    elif ($p | startswith("/") | not) or ($home != "" and ($p | startswith($home + "/.claude/")))
+    then {class:"change", categories:[]}
+    else {class:"high", categories:["outside"]} end;
+def mcp_class:
+  ((.name // "") | split("__") | last | gsub("(?<a>[a-z0-9])(?<b>[A-Z])"; "\(.a)_\(.b)") | ascii_downcase | [splits("[_-]+")]) as $tok
+  | ([ (if any($tok[]; IN("send","reply","forward","publish","share","post","comment")) then "send" else empty end),
+       (if any($tok[]; IN("delete","trash","remove")) then "delete" else empty end),
+       (if any($tok[]; IN("merge")) then "merge" else empty end) ]) as $cats
+  | if ($cats | length) > 0 then {class:"high", categories:$cats}
+    elif any($tok[]; IN("create","update","write","edit","upload","insert","append","clear","label","unlabel","apply","move","copy","rename","batch")) then {class:"change", categories:[]}
+    else {class:"none", categories:[]} end;
+if .kind == "shell" then bash_class
+elif .kind == "file" then file_class
+elif .kind == "mcp" then mcp_class
+else {class:"none", categories:[]} end
+JQ
+
+# T_TOOLCLASS as a jq function, for a program that classifies an action among other work.
+J_TOOLCLASS="def toolclass: (
+$T_TOOLCLASS);"
+
+IFS= read -r -d '' J_SELF <<'JQ' || true
+# Whether a shell command (the input, a string) is one of this script's own commands, which the
+# gate allows in every state. $self: this script's path as it was started.
+# The command holds no "$(", no backtick and no NUL anywhere. With one quoted heredoc removed (its
+# operator <<'WORD' or <<"WORD" on the first line, its body up to the first line that is exactly
+# WORD, nothing but white space after that line), the rest is:
+#   - bash "<self>" <command> ..., "<self>" <command> ..., or the same with <self> unquoted, from the start;
+#   - with quoted strings emptied and one " 2>&1" removed: none of ; & | < > ( ) # \ and no line break,
+#     and no quote left open;
+#   - no "$" at all, quoted or not: an expansion such as ${x:-...} can run across lines and hide
+#     the heredoc operator from the shell.
+def cmds: ["ask", "answer", "none", "playback", "go", "drop", "show", "status", "export", "protocol", "doctor"];
+# One pass from left to right, as the shell reads it: a quoted heredoc operator becomes f applied to
+# its word; a quoted string ('..' or "..") and a backslash escape become "_".
+def tokens(f):
+  gsub("(?<h><<[ \\t]*(?<q>['\"])(?<w>[A-Za-z_][A-Za-z0-9_]*)\\k<q>(?=[ \\t]|$))|(?<x>'[^']*'|\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|\\\\[\\s\\S])";
+    if .h != null then (.w | f) else "_" end);
+def after($p): if . != null and startswith($p) then .[($p | length):] else null end;
+def spaced: if . != null and test("^[ \\t]") then sub("^[ \\t]+"; "") else null end;
+# bash and this script's path, or the path alone (unquoted only when it needs no quotes), then a known command.
+def head_ok:
+  (if test("^bash[ \\t]") then sub("^bash[ \\t]+"; "") else . end)
+  | (after("\"" + $self + "\"") // (if $self | test("^[A-Za-z0-9_./+@%,:=-]+$") then after($self) else null end))
+  | spaced
+  | . as $rest
+  | $rest != null and any(cmds[]; . as $c | $rest | after($c) | . != null and (. == "" or test("^[ \\t]")));
+. as $cmd
+| split("\n") as $lines
+| (($lines[0] // "") | tokens("\u0000" + . + "\u0000") | split("\u0000")) as $p
+| (if ($p | length) == 3 then
+     $lines[1:] as $body
+     | ([range(0; $body | length) | select($body[.] == $p[1])] | first) as $term
+     | if $term != null and all($body[$term + 1:][]; test("^[ \\t]*$"))
+       then {head: $lines[0], rest: ($p[0] + $p[2])} else null end
+   else null end) as $doc
+| ($doc // {head: $cmd, rest: ($cmd | tokens("<"))}) as $x
+| ($self | test("[\"$`\\\\\n]") | not)
+  and ($cmd | contains("$(") or contains("`") or any(explode[]; . == 0) | not)
+  and ($x.head | contains("$") | not)
+  and ($x.head | sub("^[ \\t]+"; "") | head_ok)
+  and ($x.rest | sub(" 2>&1(?=[ \\t]|$)"; "") | test("[;&|<>()#\\\\'\"\\n]") | not)
+JQ
+
+IFS= read -r -d '' J_GATE <<'JQ' || true
+# The facts the gate decides on, in one pass. input: the state. $a: the action (slurped); its root
+# is the state's root. Runs after J_TOOLCLASS ($tmpdir and $home as there). Prints the state, the
+# turn, the class, the categories joined by ", ", whether every category is unlocked and whether
+# one is "self" (true or false), joined by US.
+. as $s
+| ($a[0] | if has("root") then .root = ($s.root // "") else . end | toolclass) as $t
+| [$s.state, ($s.turn | tostring), $t.class, ($t.categories | join(", ")),
+   (all($t.categories[]; . as $c | any($s.unlocked[]; . == $c)) | tostring),
+   (any($t.categories[]; . == "self") | tostring)]
+| join("\u001f")
+JQ
+
+# The gate's answers. In the high-risk reasons, %s is the action's categories, joined by ", ".
+MSG_TOOL_ARMED="clarify: questions are open. Ask first (clarify ask) or declare none (clarify none); nothing may change before the playback."
+MSG_TOOL_ASKED="clarify: the owner has not answered yet. Nothing may change; end the turn with the question block (clarify show)."
+MSG_TOOL_ANSWERING="clarify: the answers are not played back yet. Record them (clarify answer), then ask again or play back (clarify playback); nothing may change before the playback."
+MSG_TOOL_WAITING="clarify: high-risk action (%s) that the owner has not confirmed. Stop before this step and ask for a go; after the owner approves, run clarify go."
+MSG_TOOL_OPEN="clarify: high-risk action (%s) that the playback did not declare. Play back again with this step declared (clarify playback)."
+MSG_TOOL_SELF="clarify: the hook entry is called by Claude Code only. Use the clarify commands (ask, answer, none, playback, go, drop, show, status)."
+MSG_TOOL_OWN="clarify: its own command"
+
 IFS= read -r -d '' T_SECTIONS <<'JQ' || true
 # protocol.md, cut into its sections and filled in.
 # input: none. $proto: the text of protocol.md. $names: section names, space separated.
@@ -963,6 +1147,59 @@ m_drop_locked() {   # <the owner's words> <as shown>
   fi
 }
 
+# Whether a shell command is one of this script's own commands (J_SELF): status 0 yes, 1 no,
+# 2 the check itself failed (a jq program that does not compile, for one).
+is_self() {   # <command>
+  local rc
+  printf '%s' "$1" | jq -e -Rs --arg self "$SELF" "$J_SELF" >/dev/null 2>&1
+  rc=$?
+  case $rc in 0 | 1) return $rc ;; *) return 2 ;; esac
+}
+
+# The gate, for one action. <tool> names it in the trace; <action file> holds the normalised
+# action, whose root is taken from the state here; <command> is a shell action's command ("" for
+# any other). Prints pass, allow<US><reason> or deny<US><reason>. Reads the state without the lock;
+# its only write is the trace row of a deny or of an allow of this script's own command. The trace
+# holds the tool, the class and the categories, never the command or a path.
+m_tool() {   # <tool> <action file> <command>
+  local tool=$1 af=$2 own= line st cls cats covered self detail reason=
+  # A check that fails vouches for nothing: it is logged, and the gate decides as for any command.
+  case $3 in
+    *"$SELF"*)
+      is_self "$3"
+      case $? in 0) own=1 ;; 1) ;; *) fail_log "hook tool" "internal error (the check of its own command failed)" ;; esac ;;
+  esac
+  if [ ! -e "$S/state.json" ]; then   # no cycle: nothing to decide, and nothing is written
+    if [ -n "$own" ]; then printf 'allow\037%s\n' "$MSG_TOOL_OWN"; else echo pass; fi
+    return 0
+  fi
+  line=$(st_get --slurpfile a "$af" --arg tmpdir "${TMPDIR:-}" --arg home "${HOME:-}" "$J_TOOLCLASS$J_GATE") || return
+  IFS=$'\037' read -r st TURN cls cats covered self <<<"$line"
+  case $TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $st in IDLE | ARMED | ASKED | ANSWERING | WAITING | OPEN) ;; *) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  detail="$tool $cls ${cats:--}"; detail=${detail//, /,}   # e.g. "Bash high history,push"
+  if [ -n "$own" ]; then
+    trace tool:allow "$st" "$st" "$detail"
+    printf 'allow\037%s\n' "$MSG_TOOL_OWN"
+    return 0
+  fi
+  if [ "$st" != IDLE ] && [ "$self" = true ]; then
+    reason=$MSG_TOOL_SELF   # the hook entry: refused in every state of a cycle, whatever is unlocked
+  else
+    case $st:$cls in
+      IDLE:* | *:none) ;;
+      ARMED:*) reason=$MSG_TOOL_ARMED ;;
+      ASKED:*) reason=$MSG_TOOL_ASKED ;;
+      ANSWERING:*) reason=$MSG_TOOL_ANSWERING ;;
+      WAITING:high) [ "$covered" = true ] || reason=$(printf "$MSG_TOOL_WAITING" "$cats") ;;
+      OPEN:high) [ "$covered" = true ] || reason=$(printf "$MSG_TOOL_OPEN" "$cats") ;;
+    esac
+  fi
+  [ -n "$reason" ] || { echo pass; return 0; }
+  trace tool:deny "$st" "$st" "$detail"
+  printf 'deny\037%s\n' "$reason"
+}
+
 # ==== render
 
 # The three status lines, from the state and the current ledger.
@@ -1044,7 +1281,46 @@ h_prompt() {
   text=$(m_prompt "$H_CWD" "$H_CLASS" <"$H_DIR/prompt") || return
   a_context "${text:-$LEAD}" "$N_MSG"
 }
-h_tool() { :; }   # no gate decision yet: every tool call passes
+# Reads a tool hook's JSON on stdin into H_SID, H_TOOL and H_CMD (a shell action's command; "" for
+# any other action, or when the command holds a NUL), and writes the normalised action to
+# $H_DIR/action.json. One jq call: it runs on every tool call. The action's root is left "" here;
+# the machine takes it from the state. jq's own errors are not kept: they could quote the input.
+a_action() {
+  local prog json
+  prog='def field: tostring | if test("[\n\u001f]") then error("a hook field holds a line break") else . end;
+(.tool_name // "" | tostring) as $t
+| (.cwd // "" | tostring) as $cwd
+| (if $t == "Bash" then {kind: "shell", command: (.tool_input.command // "" | tostring), cwd: $cwd, root: ""}
+   elif $t == "Edit" or $t == "Write" or $t == "MultiEdit" or $t == "NotebookEdit" then
+     {kind: "file", path: (.tool_input.file_path // .tool_input.notebook_path // "" | tostring), cwd: $cwd, root: ""}
+   elif ($t | startswith("mcp__")) then {kind: "mcp", name: $t}
+   else {kind: "other"} end) as $a
+| ([(.session_id // "" | field), ($t | field)] | join("\u001f")) + "\n" + ($a | tojson) + "\n"
+  + (if $a.kind == "shell" and (any($a.command | explode[]; . == 0) | not) then $a.command else "" end)'
+  jq -j "$prog" >"$H_DIR/read" 2>/dev/null || { echo "clarify: the tool hook input cannot be read" >&2; return 1; }
+  H_CMD=
+  { IFS=$'\037' read -r H_SID H_TOOL && IFS= read -r json && { IFS= read -r -d '' H_CMD || :; }; } <"$H_DIR/read" || return 1
+  printf '%s\n' "$json" >"$H_DIR/action.json"
+}
+
+# Prints the answer to a tool hook: the call is denied, or allowed without asking the owner, for <reason>.
+a_permission() {   # <deny|allow> <reason>
+  jq -cn --arg d "$1" --arg r "$2" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: $d, permissionDecisionReason: $r}}'
+}
+a_deny() { a_permission deny "$1"; }     # <reason>
+a_allow() { a_permission allow "$1"; }   # <reason>
+
+h_tool() {
+  local line decision reason
+  a_action || return
+  use_session "$H_SID" || return
+  line=$(m_tool "$H_TOOL" "$H_DIR/action.json" "$H_CMD") || return
+  IFS=$'\037' read -r decision reason <<<"$line"
+  case $decision in
+    deny) a_deny "$reason" ;;
+    allow) a_allow "$reason" ;;
+  esac
+}
 h_stop() { :; }   # no turn-end check yet: every turn may end
 
 # The hooks fail open. A handler runs in a subshell with its output captured:
@@ -1099,7 +1375,29 @@ hook_run() {   # <prompt|tool|stop>
 usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
   echo "commands: ask, answer, none [--reason <text>], playback, go [--quote <text>], drop [--quote <text>]," >&2
-  echo "          show, status [--trace], protocol [--section <name>], classify, hook <prompt|tool|stop>" >&2
+  echo "          show, status [--trace], protocol [--section <name>], classify, hook <prompt|tool|stop>," >&2
+  echo "          toolclass [--tmpdir <dir>] [--home <dir>]" >&2
+}
+
+# The class of one normalised action, read as JSON on stdin: {"class":..,"categories":[..]}.
+# The temp directory and the home directory default to TMPDIR and HOME.
+cmd_toolclass() {   # [--tmpdir <dir>] [--home <dir>]
+  local tmpdir=${TMPDIR:-} home=${HOME:-} rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tmpdir) [ $# -ge 2 ] || { usage; return 2; }; tmpdir=$2; shift 2 ;;
+      --home) [ $# -ge 2 ] || { usage; return 2; }; home=$2; shift 2 ;;
+      *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
+    esac
+  done
+  jq -cn --arg tmpdir "$tmpdir" --arg home "$home" "$J_TOOLCLASS"'
+    [inputs] | if length == 1 and (.[0] | type) == "object" then .[0] | toolclass else error("not one action") end' 2>/dev/null
+  rc=$?
+  case $rc in
+    0) ;;
+    3) echo "clarify: internal error (a jq program does not compile)" >&2; return 2 ;;
+    *) echo "clarify: the input is not one JSON action" >&2; return 1 ;;
+  esac
 }
 
 # The named sections of protocol.md, filled in and joined by blank lines.
@@ -1159,6 +1457,7 @@ main() {
   case $cmd in
     hook) hook_run "${1:-}"; return ;;
     classify) classify_prompt; return ;;
+    toolclass) cmd_toolclass "$@"; return ;;
     ask | answer | none | playback | go | drop | show | status | protocol) ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
