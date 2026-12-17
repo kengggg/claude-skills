@@ -23,7 +23,3 @@ Run each as `bash "<script path>" <command>`:
 - `export`: the latest playback as Markdown (decisions, assumptions, plan). Writes nothing.
 - `doctor`: checks bash, jq, the data directory, the hooks file and recent gate failures.
 - `protocol`: print the full protocol text by hand.
-
-The injected path is the one to use. Where the plugin root is set, this also works:
-
-`bash "${CLAUDE_PLUGIN_ROOT}/scripts/clarify" protocol`

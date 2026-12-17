@@ -8,7 +8,7 @@ A gate is closed. Until the playback, a hook refuses every file edit, every shel
 ## Sequence
 
 1. Investigate, read-only. Read what the prompt refers to and what that connects to, until you can say how the relevant parts work today and what the request would touch.
-2. Choose what to ask. Ask only what would change what gets done, and only what the prompt, the project and the conversation do not already answer. Most decision-changing first. Never pad. When the owner says there is nothing to decide, take them at their word unless what you found contradicts the request. If nothing is worth asking, run `none` and go to step 5.
+2. Choose what to ask. Ask only what would change what gets done, and only what the prompt, the project and the conversation do not already answer. Most decision-changing first. Never pad. When the owner says there is nothing to decide, take them at their word unless what you found contradicts the request. Zero questions is a correct outcome: run `none` and go to step 5. Do not ask a question to confirm there is nothing to ask.
 3. Ask. Pass the round to `ask`. It prints a question block. Output that block unchanged as the end of your message and end the turn. Unchanged means the same lines and words as printed, in plain text: no Markdown, no bold, nothing reworded, shortened or regrouped (the same for the playback block). A few lines on what you found may come before the block; nothing after it. Do not answer the questions yourself and do not start the work.
 4. Wait. When the owner replies, a hook tells you what to do next.
 5. Play back. Pass `playback` what you understood and your plan. It prints a playback block ending in a `Next:` line. Output the block unchanged, then do exactly what `Next:` says.
@@ -78,7 +78,7 @@ A high-risk step needs a `reason` and every category it needs. A low-risk step h
 `{{CMD}} status --session {{SID}}` shows where the cycle stands. `{{CMD}} protocol --session {{SID}}` prints this text again.
 
 <!-- section: gate -->
-Mode: Gate. Ask everything decision-changing in one round of 1 to 7 questions. After the answers, ask another round only if something decision-changing is still open.
+Mode: Gate. Ask everything decision-changing at once. 0 questions: `none`; otherwise one round of 1 to 7. After the answers, ask another round only if something decision-changing is still open.
 
 <!-- section: interview -->
 Mode: Interview. Ask exactly one question per turn. Every question also needs `"explain"` (the idea in plain words) and `"example"` (a concrete example from common practice). After each answer, say in one or two lines what you took from it, then ask the next question. When `answer` prints a "Decisions so far" block, show it. If the owner is not sure yet, record that with `"park":true`, and offer parked questions once more at the end. End when the owner says so or when no decision-changing topic is left, then play back. Nothing changes during the interview.

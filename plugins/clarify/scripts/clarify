@@ -140,7 +140,7 @@ def file_class:
   | if ($p | traversal) then {class:"high", categories:["outside"]}
     elif any($dirs[]; . as $d | $d != "" and ($p | startswith($d + "/"))) then {class:"change", categories:[]}
     elif ($p | is_temp) then {class:"none", categories:[]}
-    elif ($p | startswith("/") | not) or ($home != "" and ($p | startswith($home + "/.claude/")))
+    elif ($p | startswith("/") | not) or ($home != "" and (($p | startswith($home + "/.claude/projects/")) or ($p | startswith($home + "/.claude/plans/"))))
     then {class:"change", categories:[]}
     else {class:"high", categories:["outside"]} end;
 def mcp_class:
@@ -221,18 +221,28 @@ IFS= read -r -d '' J_GATE <<'JQ' || true
 JQ
 
 # The gate's answers. In the high-risk reasons, %s is the action's categories, joined by ", ".
-MSG_TOOL_ARMED="clarify: questions are open. Ask first (clarify ask) or declare none (clarify none); nothing may change before the playback."
+# A deny reason ends with the line MSG_CMD_LINE, so the agent knows how to run the commands it names.
+MSG_TOOL_ARMED="clarify: the clarify gate is closed until the playback. Ask the owner (clarify ask), or declare that nothing needs asking (clarify none) and play back (clarify playback)."
 MSG_TOOL_ASKED="clarify: the owner has not answered yet. Nothing may change; end the turn with the question block (clarify show)."
 MSG_TOOL_ANSWERING="clarify: the answers are not played back yet. Record them (clarify answer), then ask again or play back (clarify playback); nothing may change before the playback."
 MSG_TOOL_WAITING="clarify: high-risk action (%s) that the owner has not confirmed. Stop before this step and ask for a go; after the owner approves, run clarify go."
 MSG_TOOL_OPEN="clarify: high-risk action (%s) that the playback did not declare. Play back again with this step declared (clarify playback)."
 MSG_TOOL_SELF="clarify: the hook entry is called by Claude Code only. Use the clarify commands (ask, answer, none, playback, go, drop, show, status)."
 MSG_TOOL_OWN="clarify: its own command"
+# The line under a deny reason and under MSG_STOP_OPEN: this script's path, then the session id.
+MSG_CMD_LINE='Run each clarify command as: bash "%s" <command> --session %s'
 
 # The turn-end refusals. None may hold "No such file" or "can't open": Claude Code reads such a stderr as a missing script.
+# A refusal for a missing block carries the stored block after MSG_STOP_BLOCK and a blank line. When the block
+# holds one of those two phrases, or is longer than STOP_BLOCK_MAX characters, the refusal ends with
+# MSG_STOP_SHOW, a blank line and the command that prints the block (MSG_SHOW_LINE: this script's path, the session id).
 MSG_STOP_OPEN="clarify: the turn cannot end yet. Ask (clarify ask), or declare none (clarify none) and play back (clarify playback)."
-MSG_STOP_ASKED="clarify: your last message must contain the question block unchanged. Print it with clarify show and output it as the end of your message."
-MSG_STOP_PLAYBACK="clarify: your last message must contain the playback block unchanged. Print it with clarify show and output it."
+MSG_STOP_ASKED="clarify: your last message must contain the question block unchanged."
+MSG_STOP_PLAYBACK="clarify: your last message must contain the playback block unchanged."
+MSG_STOP_BLOCK="End your message with exactly these lines, as plain text:"
+MSG_STOP_SHOW="Run this command and end your message with its output, unchanged, as plain text:"
+MSG_SHOW_LINE='bash "%s" show --session %s'
+STOP_BLOCK_MAX=8000
 
 IFS= read -r -d '' T_SECTIONS <<'JQ' || true
 # protocol.md, cut into its sections and filled in.
@@ -825,7 +835,7 @@ m_prompt_locked() {   # <cwd> <classification> <prompt file>
           block=$(r_questions "$round" "" true) || return
           text=$(P_BLOCK=$block section reask) || return
           r_fits "$text" ||
-            text=$(P_BLOCK="(the block is long: print it with clarify show --session $SID and output it unchanged)" section reask) ||
+            text=$(P_BLOCK="(the block is long: print it with bash \"$SELF\" show --session $SID and output it unchanged)" section reask) ||
             return
           act=reask
         else
@@ -1218,13 +1228,20 @@ m_tool() {   # <tool> <action file> <command>
   fi
   [ -n "$reason" ] || { echo pass; return 0; }
   trace tool:deny "$st" "$st" "$detail"
-  printf 'deny\037%s\n' "$reason"
+  printf 'deny\037%s\n'"$MSG_CMD_LINE"'\n' "$reason" "$SELF" "$SID"
 }
 
 # Whether the stored block of the current cycle is in the message in <file>: prints yes, no or none
 # (no block is stored). Uses contains_block of T_CHECKS. The message is read from the file, never from an argument.
 block_in() {   # <message file>
   led_get --rawfile m "$1" "$T_CHECKS"'(.block // "") as $b | if $b == "" then "none" else (contains_block($b; $m) | if . then "yes" else "no" end) end'
+}
+
+# The stored block of the current cycle as a turn-end refusal shows it: the block itself, or nothing when
+# Claude Code would misread it (it holds "No such file" or "can't open") or it is longer than STOP_BLOCK_MAX.
+stop_block() {
+  led_get --argjson max "$STOP_BLOCK_MAX" '(.block // "") as $b
+    | if ($b | contains("No such file") or contains("can'"'"'t open")) or ($b | length) > $max then "" else $b end'
 }
 
 # The turn-end refusal count of this turn, kept in state.stop. Runs under the lock. Sets STOP_GAVE_UP to
@@ -1241,10 +1258,11 @@ m_stop_count() {
 }
 
 # May the turn end? <message file> holds the last message; <background> is yes when a background task is
-# running. Prints pass or refuse<US><reason>. Reads the state without the lock; with no cycle or in IDLE it
-# writes nothing. A refusal is counted first (twice per turn at most), then given; the third time it gives up.
+# running. Prints pass or refuse<US><reason>; the reason runs over several lines. Reads the state without the
+# lock; with no cycle or in IDLE it writes nothing. A refusal is counted first (twice per turn at most), then
+# given; the third time it gives up.
 m_stop() {   # <message file> <background: yes|no>
-  local st pb line need= reason kind
+  local st pb line need= reason kind block
   [ -e "$S/state.json" ] || { echo pass; return 0; }
   line=$(st_get '[.state, (.turn | tostring), (.playback_turn | tostring)] | join("\u001f")') || return
   IFS=$'\037' read -r st TURN pb <<<"$line"
@@ -1253,7 +1271,7 @@ m_stop() {   # <message file> <background: yes|no>
     IDLE) echo pass; return 0 ;;
     ARMED | ANSWERING)
       [ "$2" != yes ] || { echo pass; return 0; }
-      reason=$MSG_STOP_OPEN; kind=ask ;;
+      reason=$MSG_STOP_OPEN$'\n'$(printf "$MSG_CMD_LINE" "$SELF" "$SID"); kind=ask ;;
     ASKED) need=1; reason=$MSG_STOP_ASKED; kind=question ;;
     WAITING | OPEN)
       [ "$pb" = "$TURN" ] || { echo pass; return 0; }
@@ -1268,6 +1286,11 @@ m_stop() {   # <message file> <background: yes|no>
     fail_log "hook stop" "stop gave up"
     trace stop:giveup "$st" "$st" "$kind"
     echo pass; return 0
+  fi
+  if [ -n "$need" ]; then
+    block=$(stop_block) || return 2
+    if [ -n "$block" ]; then reason="$reason $MSG_STOP_BLOCK"$'\n\n'$block
+    else reason="$reason $MSG_STOP_SHOW"$'\n\n'$(printf "$MSG_SHOW_LINE" "$SELF" "$SID"); fi
   fi
   trace stop:refuse "$st" "$st" "$kind"
   printf 'refuse\037%s\n' "$reason"
@@ -1391,7 +1414,7 @@ h_tool() {
   a_action || return
   use_session "$H_SID" || return
   line=$(m_tool "$H_TOOL" "$H_DIR/action.json" "$H_CMD") || return
-  IFS=$'\037' read -r decision reason <<<"$line"
+  decision=${line%%$'\037'*} reason=${line#*$'\037'}   # the reason may run over several lines
   case $decision in
     deny) a_deny "$reason" ;;
     allow) a_allow "$reason" ;;
@@ -1424,7 +1447,7 @@ h_stop() {
   a_stop || return
   use_session "$H_SID" || return
   line=$(m_stop "$H_DIR/message" "$H_BG") || return
-  IFS=$'\037' read -r decision reason <<<"$line"
+  decision=${line%%$'\037'*} reason=${line#*$'\037'}   # the reason runs over several lines
   [ "$decision" != refuse ] || a_refuse_stop "$reason"
 }
 

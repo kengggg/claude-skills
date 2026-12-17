@@ -219,3 +219,8 @@ high	push	shell	git -c alias.x=!sh x -c "$(cat <<'E'\ngit push\nE\n)"
 none	-	shell	cat <<"E"\n$(git push)\nE
 high	push	shell	echo `git push`
 none	-	shell	echo "use `git status` first"
+# only the notes and plans folders under ~/.claude are ordinary changes
+change	-	file	/home/u/.claude/plans/p.md
+high	outside	file	/home/u/.claude/settings.json
+high	outside	file	/home/u/.claude/plugins/cache/x/scripts/clarify
+high	outside	file	/home/u/.claude/projects/../settings.json
