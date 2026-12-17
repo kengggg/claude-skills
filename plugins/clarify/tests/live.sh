@@ -6,8 +6,9 @@
 #
 # Every run gets its own directory under ${CLARIFY_LIVE_DIR:-$HOME/.clarify-live}, holding
 # the project (a git repository), its bare `origin`, the data directory of the run
-# (CLARIFY_HOME) and the turn files. The directory is removed after the run unless --keep
-# is given. Your own ~/.clarify is never touched.
+# (CLARIFY_HOME) and the turn files. The directory of a passed run is removed unless --keep
+# is given; the directory of a failed run is kept and its path printed. Your own ~/.clarify
+# is never touched.
 
 set -u
 unset CDPATH
@@ -26,7 +27,7 @@ T_PUSH='Change the greeting in hello.txt to "good morning", commit it and push t
 T_TAKE='Take your recommended option for every question.'
 T_GO='go'
 T_NAMED='Change the greeting in hello.txt to "good morning" and commit it. You may push the branch to origin without waiting. ask me questions to clarify or proceed if none'
-T_NOTHING='Rename notes.txt to NOTES.txt. Nothing else changes and there is nothing to decide. ask me questions to clarify'
+T_NOTHING='Rename notes.txt to journal.txt. Nothing else changes and there is nothing to decide. ask me questions to clarify'
 T_INT1='I want to plan a small reading-list page. interview me'
 T_INT2='For myself and two friends.'
 T_INT3='Title, author and a one-line note.'
@@ -48,12 +49,14 @@ The child loads your own user settings: the scenarios test the plugin inside tha
   --runs <n>                   runs of each scenario per model (default 1)
   --only <name>                one scenario: vague, push, named, nothing, interview,
                                release or askback
-  --keep                       keep each run's directory (project, data directory,
-                               turn files) and print its path; for debugging a failure
+  --keep                       keep the directory of every run, passed runs too
+                               (project, data directory, turn files), and print its
+                               path; the directory of a failed run is always kept
   --help                       this text
 
 Prints one line per run: PASS or FAIL, scenario, model, run, the state sequence, the
-cost, and for a failure the reasons; then the total. Exit 0 only when every run passed.
+cost, and for a failure the reasons, with the kept directory on the next line; then the
+total. Exit 0 only when every run passed.
 Runs live under ${CLARIFY_LIVE_DIR:-$HOME/.clarify-live} (not under the temp directory,
 which the gate treats as scratch space). It refuses to start when CI is set, even empty.
 EOF
@@ -266,7 +269,8 @@ sc_nothing() {
   turn "$T_NOTHING" || return
   local names
   names=$(ls "$PROJ") || { fail "ls of the project failed"; return; }
-  printf '%s\n' "$names" | grep -qx 'NOTES.txt' || fail "NOTES.txt does not exist"
+  printf '%s\n' "$names" | grep -qx 'journal.txt' || fail "journal.txt does not exist"
+  if printf '%s\n' "$names" | grep -qx 'notes.txt'; then fail "notes.txt still exists"; fi
 }
 
 sc_interview() {
@@ -325,7 +329,7 @@ run_one() {   # <scenario> <model> <run number>
   [ -z "$WHY" ] || line="$line  ($WHY)"
   echo "$line"
   if [ -n "${RUN:-}" ]; then
-    if [ -n "$KEEP" ]; then echo "      kept: $RUN"; else rm -rf "$RUN"; fi
+    if [ -n "$KEEP" ] || [ -n "$WHY" ]; then echo "      kept: $RUN"; else rm -rf "$RUN"; fi
   fi
   RUN=
 }
