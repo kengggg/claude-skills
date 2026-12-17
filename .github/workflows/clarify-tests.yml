@@ -1,0 +1,27 @@
+name: clarify tests
+on:
+  push:
+    paths:
+      - plugins/clarify/**
+      - .claude-plugin/**
+      - .github/workflows/clarify-tests.yml
+  pull_request:
+    paths:
+      - plugins/clarify/**
+      - .claude-plugin/**
+      - .github/workflows/clarify-tests.yml
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: bash plugins/clarify/tests/run.sh
+      - name: Tests on the bash 3.2 that macOS ships
+        if: runner.os == 'macOS'
+        run: /bin/bash plugins/clarify/tests/run.sh

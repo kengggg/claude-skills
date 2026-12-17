@@ -1,0 +1,6 @@
+{
+  "name": "clarify",
+  "description": "Makes the agent ask clarifying questions, one numbered round at a time, and play back its understanding before it changes anything.",
+  "author": { "name": "kengggg" },
+  "license": "MIT"
+}

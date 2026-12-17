@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# clarify: makes the agent ask before it acts. One script, run by the hooks
+# and by the agent. Needs bash 3.2 or later and jq.
+
+set -u
+
+# ==== tables
+
+# ==== store
+
+# ==== machine
+
+# ==== render
+
+# ==== adapter: claude code
+
+# ==== end adapter
+
+# ==== commands
+
+usage() {
+  echo "usage: clarify <command> [--session <id>]" >&2
+}
+
+main() {
+  local cmd=${1:-}
+  if [ -z "$cmd" ]; then usage; return 2; fi
+  shift
+  case $cmd in
+    hook)
+      # Hooks fail open: an unknown hook does nothing and says nothing.
+      return 0 ;;
+    *)
+      echo "clarify: unknown command '$cmd'" >&2
+      usage
+      return 2 ;;
+  esac
+}
+
+main "$@"
