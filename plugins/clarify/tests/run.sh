@@ -603,6 +603,10 @@ test_gate_always_allows_the_clarify_script() {
   eq "$(sh_ "$self status --session $SID")" allow "with no cycle"
   say "Update the footer. ask me questions to clarify" >/dev/null
   eq "$(sh_ "$(printf '%s ask --session %s <<'"'"'CLARIFY_EOF'"'"'\n{"questions":[{"text":"Keep it; or drop it | both?","why":"w > x","open":true}]}\nCLARIFY_EOF' "$self" "$SID")")" allow "heredoc with ; | > in the text"
+  body='{"questions":[{"text":"Keep `foo()` and $(date)?","why":"w","open":true}]}'
+  eq "$(sh_ "$self ask --session $SID <<'CLARIFY_EOF'"$'\n'"$body"$'\n'"CLARIFY_EOF")" allow "backticks and \$( in a quoted heredoc body"
+  eq "$(sh_ "$self go --session $SID <<'CLARIFY_EOF'"$'\n'"rename \`foo\` first"$'\n'"CLARIFY_EOF")" allow "the owner's words with backticks"
+  isnt test "$(sh_ "$self ask --session $SID <<CLARIFY_EOF"$'\n'"$body"$'\n'"CLARIFY_EOF")" = allow   # unquoted: the shell expands the body
   eq "$(sh_ "\"$PLUGIN/scripts/clarify\" show --session $SID 2>&1")" allow; eq "$(sh_ "$self frobnicate")" pass "an unknown command is not vouched for"
   ln -s "$PLUGIN" "$TMP/linked"; out=$(jq -cn --arg c "bash \"$TMP/linked/scripts/clarify\" status --session $SID" --arg s "$SID" '{session_id: $s, cwd: "/", tool_name: "Bash", tool_input: {command: $c}}' | "$BASH" "$TMP/linked/scripts/clarify" hook tool)
   eq "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" allow "started through a linked directory"

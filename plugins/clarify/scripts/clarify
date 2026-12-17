@@ -162,9 +162,10 @@ $T_TOOLCLASS);"
 IFS= read -r -d '' J_SELF <<'JQ' || true
 # Whether a shell command (the input, a string) is one of this script's own commands, which the
 # gate allows in every state. $self: this script's path as it was started.
-# The command holds no "$(", no backtick and no NUL anywhere. With one quoted heredoc removed (its
-# operator <<'WORD' or <<"WORD" on the first line, its body up to the first line that is exactly
-# WORD, nothing but white space after that line), the rest is:
+# The command holds no NUL. With one quoted heredoc removed (its operator <<'WORD' or <<"WORD" on
+# the first line, its body up to the first line that is exactly WORD, nothing but white space after
+# that line; the shell never expands that body, so it may hold anything), the rest is:
+#   - free of "$(" and backticks;
 #   - bash "<self>" <command> ..., "<self>" <command> ..., or the same with <self> unquoted, from the start;
 #   - with quoted strings emptied and one " 2>&1" removed: none of ; & | < > ( ) # \ and no line break,
 #     and no quote left open;
@@ -196,7 +197,8 @@ def head_ok:
    else null end) as $doc
 | ($doc // {head: $cmd, rest: ($cmd | tokens("<"))}) as $x
 | ($self | test("[\"$`\\\\\n]") | not)
-  and ($cmd | contains("$(") or contains("`") or any(explode[]; . == 0) | not)
+  and ($cmd | any(explode[]; . == 0) | not)
+  and ($x.head | contains("$(") or contains("`") | not)
   and ($x.head | contains("$") | not)
   and ($x.head | sub("^[ \\t]+"; "") | head_ok)
   and ($x.rest | sub(" 2>&1(?=[ \\t]|$)"; "") | test("[;&|<>()#\\\\'\"\\n]") | not)
