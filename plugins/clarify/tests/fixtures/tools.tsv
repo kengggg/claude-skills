@@ -186,3 +186,24 @@ high	push	shell	cat <<'E' | sh\ngit push\nE
 high	delete	shell	eval "$(cat <<E\nrm -rf src\nE\n)"
 change	-	shell	git commit -m "$(cat <<'EOF'\nfix the footer\n\ngit push comes later\nEOF\n)"
 high	send	shell	gh pr create --title footer --body "$(cat <<'EOF'\nrm -rf is not used\ngit push origin main\nEOF\n)"
+# heredoc bodies are judged unless the command is plainly cat (the re-review's sixteen forms)
+high	push	shell	echo "\ncat <<E\n"; git push\nE
+high	push	shell	echo '\ncat <<E\n'; git push\nE
+high	push	shell	cat <<E; echo "\n"; git push\nE
+high	push	shell	echo $((1\n<<E))\ngit push\nE
+high	push	shell	echo $[1<<E ]\ngit push\nE
+high	push	shell	echo `true <<E `\ngit push\nE
+high	push	shell	bash \\\n<<E\ngit push\nE
+high	push	shell	cat <<E |\ngit push\nE\nbash
+high	push	shell	f() { bash; }\nf <<E\ngit push\nE
+high	push	shell	$SHELL <<E\ngit push\nE
+high	push	shell	. /dev/stdin <<E\ngit push\nE
+high	push	shell	echo "x" | cat - <<'A' >/dev/null\ncat <<E\nA\ngit push\nE
+high	push	shell	cat <<E\n E\ncat <<F\nE\ngit push\nF
+high	push	shell	echo "$(cat <<E\nx\nE)"\ngit push\nE\n)"
+high	push	shell	echo "$(cat <<E )"\ngit push\nE
+high	push	shell	bash <<'A'\ncat <<E\nA\ngit push\nE
+high	push	shell	echo 'a <<E b'\ngit push\nE
+high	push	shell	cat <<'E'-\nx\nE-\ngit push\nE
+high	push	shell	cat <<E\nx\nE\ncat <<F\ny\nF\ngit push
+none	-	shell	cat <<'EOF' > /tmp/notes.txt\ngit push is step 3\nrm -rf build is step 4\nEOF
