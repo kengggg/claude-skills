@@ -40,6 +40,7 @@ Usage: bash plugins/clarify/tests/live.sh [--model haiku|default|both] [--runs <
 Runs the live scenarios against a real headless Claude Code (`claude -p`) with this
 plugin loaded through --plugin-dir. Each turn costs money (each is capped at 0.50 USD);
 no new turn starts once the total reaches 15 USD.
+The child loads your own user settings: the scenarios test the plugin inside that setup.
 
   --model haiku|default|both   haiku (the default), the model your Claude Code uses
                                by default, or both, one after the other
@@ -149,9 +150,10 @@ EOF
 # ---- one turn -------------------------------------------------------------------
 
 # Sends <text> as the owner's next prompt. Writes turns/NN.{prompt,json,err,result}; adds the
-# turn's cost; then, when the turn ends in ASKED, WAITING or OPEN reached in this turn, checks
-# that the stored block is in the turn's final message. Status 1 when no turn could run (the
-# cap was reached, or claude gave no usable answer): the run stops there.
+# turn's cost; then, when ask or playback moved the state in this turn to the state it ends in
+# (ASKED, WAITING or OPEN), checks that the stored block is in the turn's final message (a turn
+# that reaches OPEN through go prints no block, as the Stop hook also holds). Status 1 when no
+# turn could run (the cap was reached, or claude gave no usable answer): the run stops there.
 turn() {   # <text>
   local text=$1 f before out cost sid err st
   if reached "$TOTAL" "$CAP"; then STOPPED=1; fail "the $CAP USD cap was reached"; return 1; fi
@@ -186,7 +188,7 @@ turn() {   # <text>
   case $st in
     ASKED | WAITING | OPEN)
       if [ -f "$SES/trace.tsv" ] &&
-        awk -F '\t' -v b="$before" -v s="$st" 'NR > b && $4 != $5 && $5 == s { found = 1 } END { exit !found }' "$SES/trace.tsv"; then
+        awk -F '\t' -v b="$before" -v s="$st" 'NR > b && ($3 == "ask" || $3 == "playback") && $4 != $5 && $5 == s { found = 1 } END { exit !found }' "$SES/trace.tsv"; then
         clarify check-block --session "$SID" --message-file "$f.result" ||
           fail "turn $TN: the final message lacks the block of $st"
       fi ;;

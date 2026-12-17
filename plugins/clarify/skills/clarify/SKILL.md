@@ -24,10 +24,6 @@ Run each as `bash "<script path>" <command>`:
 - `doctor`: checks bash, jq, the data directory, the hooks file and recent gate failures.
 - `protocol`: print the full protocol text by hand.
 
-If the script path is not in your context, this file's own location gives it. From the skill directory:
-
-`bash "${CLAUDE_SKILL_DIR}/../../scripts/clarify" protocol`
-
-or, where the plugin root is set:
+The injected path is the one to use. Where the plugin root is set, this also works:
 
 `bash "${CLAUDE_PLUGIN_ROOT}/scripts/clarify" protocol`

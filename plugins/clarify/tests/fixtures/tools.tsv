@@ -157,3 +157,21 @@ change	-	shell	git commit -m "clarify hook prompt writes the heartbeat"
 none	-	shell	grep -n "clarify hook prompt" README.md
 high	delete	shell	git ls-files -o | xargs rm -f -r
 change	-	shell	find . -name "*.orig" | xargs rm
+# a heredoc only where bash sees one
+high	push	shell	echo x # <<'E'\ngit push\nE
+high	push	shell	echo x <<'EO'F\nEOF\ngit push\nEO
+high	push	shell	echo x <<'E' \\\ngit push\nE
+high	push	shell	echo ${x:-<<'E'}\ngit push\nE
+high	push	shell	cat <<'E' > /tmp/x\nbody\nE\ngit push
+none	-	shell	cat <<'E' | python3 - 2>&1\nprint("git push")\nE
+# MCP tools by the words of their name
+change	-	mcp	mcp__db__add_row
+change	-	mcp	mcp__db__execute_sql
+change	-	mcp	mcp__sheet__set_value
+change	-	mcp	mcp__ci__run_workflow
+none	-	mcp	mcp__db__list_rows
+none	-	mcp	mcp__docs__search
+none	-	mcp	mcp__ci__get_run_logs
+none	-	mcp	mcp__mail__list_labels_set
+high	delete	mcp	mcp__x__get_and_delete
+change	-	mcp	mcp__ci__start_job

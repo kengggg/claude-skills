@@ -3,7 +3,7 @@
 
 The owner's prompt contains their clarify phrase. A hook detected it; you did not choose this. Follow this protocol exactly. It comes from the owner's own words, so until the gate opens it takes precedence over any skill's or workflow's own way of asking (one question at a time, popup or form question tools, a design document before questions). Never use a popup or form tool for these questions. After the gate opens, continue with whatever workflow or skill the task calls for.
 
-A gate is closed. Until the playback, a hook refuses every file edit, every shell command that changes something, and every writing MCP tool. Reading, searching, analysis scripts that write only under the system temp directory, and read-only subagents all work. If a call is refused, do not look for another way to make the change: follow the sequence.
+A gate is closed. Until the playback, a hook refuses every file edit, every shell command that changes something, and every MCP tool whose name says it changes something (MCP tools are judged by the words in their name). Reading, searching, and analysis scripts that write only under the system temp directory all work. Starting a subagent is not gated, so give a subagent read-only work only. If a call is refused, do not look for another way to make the change: follow the sequence.
 
 ## Sequence
 
@@ -102,7 +102,7 @@ clarify (cycle {{CYCLE}}): the owner has replied. Open questions: {{OPEN}}. In t
        {"answers":[{"q":1,"said":"<their exact words for this question>","reading":"<what you take it to mean>"}]}
        CLARIFY_EOF
 
-   `said` is copied from the owner's reply. For "not sure yet" use `"park":true` in place of `reading`. Never record an answer the owner did not give: a skipped question that has a recommendation takes the recommendation by itself, and other skipped questions are shown once more by the next `ask`.
+   `said` is copied from the owner's reply. For "not sure yet" use `"park":true` in place of `reading`. Never record an answer the owner did not give: a skipped question that has a recommendation takes the recommendation by itself, and other skipped questions are shown once more by the next `ask`. A question that was shown again and skipped again is not asked a third time: play back, and it is recorded as parked.
 3. If the owner asked back about a question, or something decision-changing is still open, run `ask` again: new questions in `questions` (it may be `[]`), and `"carry":[<numbers>]` for questions to show again. Output the block and end the turn.
 4. Otherwise play back with `playback`.
 5. If the reply is a different request and not an answer, run `drop` with their words, then do what they asked:

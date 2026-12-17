@@ -59,7 +59,9 @@ def all_temp: "(?:\\s*(?:-[^\\s;&|]*|" + harmless + "))*\\s*" + tpath + "(?:\\s*
 def last_temp: "(?:" + seg + "\\s)?" + tpath + "\\s*(?:" + harmless + "\\s*)*" + cmd_end;
 def cs: "(?:^\\s*|[;&|(){}]\\s*|\\n\\s*|\\b(?:sudo|env|time|nohup|xargs|exec|then|do|else|eval|command|builtin)\\s+(?:-\\S+\\s+)*|-c\\s+[\"']\\s*)(?:\\w+=\\S*\\s+)*(?:[^\\s;&|\"']*/)?";
 def git: cs + "git\\s+(?:-C\\s+\\S+\\s+|-c\\s+\\S+\\s+|--no-pager\\s+)*";
-def strip_heredocs: gsub("<<-?\\s*['\"]?(?<w>[A-Za-z_][A-Za-z0-9_]*)['\"]?[^\\n]*\\n[\\s\\S]*?\\n\\s*\\k<w>(?=\\n|$)"; " ");
+# A heredoc is stripped only where bash sees one: the operator line holds no "#" and no "${" before it, the word
+# stands alone (nothing glued to it), and the line does not end in a backslash. Anything else stays and is judged.
+def strip_heredocs: gsub("(?<pre>(?:^|\\n)(?:(?!\\$\\{)[^\\n#])*)<<-?[ \\t]*(?:'(?<a>[A-Za-z_][A-Za-z0-9_]*)'|\"(?<b>[A-Za-z_][A-Za-z0-9_]*)\"|(?<c>[A-Za-z_][A-Za-z0-9_]*))(?![A-Za-z0-9_'\"])(?<rest>[^\\n]*)(?<!\\\\)\\n[\\s\\S]*?\\n[ \\t]*(?:\\k<a>|\\k<b>|\\k<c>)(?=\\n|$)"; "\(.pre) \(.rest)");
 def strip_quotes: gsub("'[^']*'"; "''") | gsub("\"(?:[^\"\\\\]|\\\\.)*\""; "\"\"");
 def high_table: [
   {cat:"history", re:(git + "push\\b" + seg + "\\s(?:--force(?:-with-lease)?\\b|-f\\b|\\+\\S)")},
@@ -147,7 +149,8 @@ def mcp_class:
        (if any($tok[]; IN("delete","trash","remove")) then "delete" else empty end),
        (if any($tok[]; IN("merge")) then "merge" else empty end) ]) as $cats
   | if ($cats | length) > 0 then {class:"high", categories:$cats}
-    elif any($tok[]; IN("create","update","write","edit","upload","insert","append","clear","label","unlabel","apply","move","copy","rename","batch")) then {class:"change", categories:[]}
+    elif ($tok[0] // "") | IN("get","list","read","search","fetch","find","describe","show","query","count","check","view","download","lookup","status","preview","validate","diff") then {class:"none", categories:[]}
+    elif any($tok[]; IN("create","update","write","edit","upload","insert","append","clear","label","unlabel","apply","move","copy","rename","batch","add","set","put","patch","execute","exec","run","save","import","sync","archive","mark","modify","replace","submit","start","stop","cancel","approve","assign","invite","grant","revoke")) then {class:"change", categories:[]}
     else {class:"none", categories:[]} end;
 if .kind == "shell" then bash_class
 elif .kind == "file" then file_class
