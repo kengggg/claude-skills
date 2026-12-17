@@ -296,6 +296,26 @@ test_answer_takes_over_a_stale_lock() {   # a writer that died left its lock beh
   out=$(c answer <<<"$A2"); eq $? 0 exit; has "$out" "Recorded 2"
   isnt test -e "$d/lock"; eq "$(ls "$d" | grep -c stale)" 0 "stale lock directories left"
 }
+test_lock_takeover_keeps_a_fresh_lock() {   # another waiter takes over and locks between our look and our move
+  replied; d=$CLARIFY_HOME/sessions/$SID; m=$TMP/shim-fresh; mkdir -p "$m"
+  mkdir "$d/lock"; echo 1000000000 >"$d/lock/at"
+  # a mv that, the first time it moves the lock, makes that lock fresh just before
+  printf '#!/bin/sh\ncase $1 in */lock) [ -e "%s/done" ] || { : >"%s/done"; date +%%s >"$1/at"; } ;; esac\nexec /bin/mv "$@"\n' "$m" "$m" >"$m/mv"
+  chmod +x "$m/mv"; t=$(date +%s)
+  out=$(PATH=$m:$PATH; c answer <<<"$A2" 2>&1); eq $? 2 exit; has "$out" "busy"
+  at=; read -r at <"$d/lock/at"; is test "${at:-0}" -ge "$t"   # the fresh lock is still in place
+  eq "$(ls "$d" | grep -c stale)" 0 "stale lock directories left"
+  eq "$(led '[.questions[].status] | join(" ")')" "open open" "answers recorded without the lock"
+}
+test_lock_wait_is_bounded() {   # a stale lock that cannot be moved away: the wait still ends by itself
+  replied; d=$CLARIFY_HOME/sessions/$SID; m=$TMP/shim-fail; mkdir -p "$m"
+  mkdir "$d/lock"; echo 1000000000 >"$d/lock/at"
+  printf '#!/bin/sh\ncase $1 in */lock) exit 1 ;; esac\nexec /bin/mv "$@"\n' >"$m/mv"; chmod +x "$m/mv"
+  (PATH=$m:$PATH; exec "$BASH" "$CLARIFY_SH" answer --session "$SID" <<<"$A2" >"$TMP/out" 2>&1) & pid=$!
+  n=0; while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then kill "$pid"; wait "$pid" 2>/dev/null; no "the wait did not end within 10 s"; return; fi
+  wait "$pid"; eq $? 2 exit; has "$(cat "$TMP/out")" "busy"
+}
 test_skipped_question_with_a_recommendation_is_assumed_at_the_next_round() {
   asked; say "1. b" >/dev/null; c answer <<<'{"answers":[{"q":1,"said":"b","reading":"only shared layout pages"}]}' >/dev/null
   out=$(c ask <<<"$QOPEN"); eq $? 0 exit

@@ -349,6 +349,9 @@ led_put() { led_file && j_put "$LED" "$@"; }
 lock_take() {
   local i=0 at now moved=$S/lock.stale.$$ was
   until mkdir "$S/lock" 2>/dev/null; do
+    # Every pass counts, a takeover attempt included, so the wait always ends.
+    i=$((i + 1))
+    [ "$i" -le 30 ] || { echo "clarify: the session is busy (its lock is held)" >&2; return 2; }
     now=$(date +%s); at=
     [ -f "$S/lock/at" ] && read -r at <"$S/lock/at"
     case $at in '' | *[!0123456789]*) at=$now; echo "$now" >"$S/lock/at" 2>/dev/null ;; esac
@@ -363,8 +366,6 @@ lock_take() {
       fi
       continue
     fi
-    i=$((i + 1))
-    [ "$i" -le 30 ] || { echo "clarify: the session is busy (its lock is held)" >&2; return 2; }
     sleep 0.1
   done
   date +%s >"$S/lock/at"
