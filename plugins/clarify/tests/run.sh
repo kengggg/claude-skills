@@ -159,6 +159,18 @@ test_start_without_jq_says_so() {
   out=$(jq -cn '{session_id: "s", cwd: "/", prompt: "ask me questions to clarify"}' | PATH=$TMP/nojq "$BASH" "$CLARIFY_SH" hook prompt 2>&1)
   eq $? 0 exit; has "$out" '"systemMessage"'; has "$out" "jq"; is test -s "$CLARIFY_HOME/fail.log"
 }
+test_start_render_failure_saves_nothing() {   # Review Focus 3: no protocol text, no closed gate
+  new_session; mkdir -p "$TMP/bare/scripts"; cp "$CLARIFY_SH" "$TMP/bare/scripts/clarify"   # no protocol.md beside it
+  out=$(jq -cn --arg s "$SID" --arg c "$WORK" '{session_id: $s, cwd: $c, prompt: "ask me questions to clarify"}' | "$BASH" "$TMP/bare/scripts/clarify" hook prompt 2>&1)
+  eq $? 0 exit; eq "$out" "" output
+  isnt test -e "$CLARIFY_HOME/sessions/$SID"; is test -s "$CLARIFY_HOME/fail.log"
+  say "ask me questions to clarify" >/dev/null   # the real script: a cycle at ARMED
+  out=$(jq -cn --arg s "$SID" --arg c "$WORK" '{session_id: $s, cwd: $c, prompt: "also keep the year"}' | "$BASH" "$TMP/bare/scripts/clarify" hook prompt 2>/dev/null)
+  eq "$(st '.state + " " + (.turn|tostring)')" "ARMED 1" "state after a failed render while armed"
+  eq "$(led '.prompts | length')" 1 "ledger after a failed render while armed"
+  jq -cn --arg s "$SID" --arg c "$WORK" '{session_id: $s, cwd: $c, prompt: "clarify off"}' | "$BASH" "$TMP/bare/scripts/clarify" hook prompt >/dev/null 2>&1
+  eq "$(st .state)" ARMED "state after a failed render of a release"
+}
 test_start_prunes_old_sessions() {
   new_session; mkdir -p "$CLARIFY_HOME/sessions/old" "$CLARIFY_HOME/sessions/recent"
   touch -t 202601010000 "$CLARIFY_HOME/sessions/old"

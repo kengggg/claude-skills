@@ -225,10 +225,19 @@ prune_old() {
 # Whether a classification (jq's compact output) has <field> true.
 m_says() { case $2 in *"\"$1\":true"*) return 0 ;; esac; return 1; }   # <field> <classification>
 
+# The sections a trigger injects, for a state (or a classification, which has
+# the same mode and flags): core, the mode, then each set flag in the order teach, advance_go, more.
+J_NAMES='def names: "core " + .mode + ([("teach", "advance_go", "more") as $f | select(.flags[$f]) | " " + $f] | add // "");'
+# A prompt joining the cycle ($c its classification, $kind its kind): its flags
+# merge, and so does its mode for a trigger.
+J_MERGE='reduce ($c.flags | keys_unsorted[]) as $k (.; .flags[$k] = ((.flags[$k] // false) or $c.flags[$k]))
+  | .more_pending = (.more_pending or $c.flags.more)
+  | if $kind == "trigger" and $c.mode == "interview" then .mode = "interview" else . end'
+
 # The owner's prompt: the prompt table. Prints the text to add to the agent's context, if any.
 # The classification may be given (the adapter computes it while reading the hook input).
 m_prompt() {   # <cwd> [classification], the prompt on stdin
-  local cwd=$1 class=${2:-} pf
+  local cwd=$1 class=${2:-} pf rc
   # The common case first, with no further process: no cycle in this session and no phrase.
   if [ -n "$class" ] && [ ! -e "$S/state.json" ] && ! m_says trigger "$class"; then return 0; fi
   scratch || return 1
@@ -237,11 +246,16 @@ m_prompt() {   # <cwd> [classification], the prompt on stdin
   [ -n "$class" ] || class=$(jq -cRs "$T_CLASSIFY" <"$pf") || return 1
   [ -e "$S/state.json" ] || m_says trigger "$class" || return 0
   mkdir -p "$S" || return 1
-  locked m_prompt_locked "$cwd" "$class" "$pf"
+  locked m_prompt_locked "$cwd" "$class" "$pf" && return 0
+  rc=$?
+  rmdir "$S" 2>/dev/null   # a cycle that failed to start leaves no session directory
+  return $rc
 }
 
+# Each row makes its text before it saves anything: when the text cannot be
+# made, the state stays as it was and the hook fails open as a whole.
 m_prompt_locked() {   # <cwd> <classification> <prompt file>
-  local cwd=$1 class=$2 pf=$3 from=IDLE kind=other line
+  local cwd=$1 class=$2 pf=$3 from=IDLE kind=other line names text=
   CYCLE=0 TURN=0
   if [ -e "$S/state.json" ]; then
     line=$(st_get '[(.state // ""), (.cycle | tostring), (.turn | tostring)] | join("\u001f")') || return
@@ -255,21 +269,27 @@ m_prompt_locked() {   # <cwd> <classification> <prompt file>
   case $from in
     IDLE)
       [ "$kind" = trigger ] || return 0   # a release or any other prompt: nothing
-      m_new_cycle "$cwd" "$class" "$pf" || return
-      m_protocol ;;
+      CYCLE=$((CYCLE + 1))                # the new cycle's number, which its text names
+      names=$(jq -rn --argjson s "$class" "$J_NAMES"' $s | names') &&
+        text=$(sections 9500 $names) &&
+        m_new_cycle "$cwd" "$class" "$pf" ;;
     ARMED)
       case $kind in
-        release) m_release "$from" "$class" "$pf" ;;
-        trigger) m_merge "$from" "$kind" "$class" "$pf" && m_protocol ;;
-        *) m_merge "$from" "$kind" "$class" "$pf" && section armed ;;
+        release) text=$(section released) && m_release "$from" "$class" "$pf" ;;
+        trigger)
+          names=$(st_get --arg kind "$kind" --argjson c "$class" "$J_NAMES ($J_MERGE) | names") &&
+            text=$(sections 9500 $names) &&
+            m_merge "$from" "$kind" "$class" "$pf" ;;
+        *) text=$(section armed) && m_merge "$from" "$kind" "$class" "$pf" ;;
       esac ;;
     ASKED | ANSWERING | WAITING | OPEN)
       # Only the release column so far: any other prompt leaves the state as it is.
       case $kind in
-        release) m_release "$from" "$class" "$pf" ;;
+        release) text=$(section released) && m_release "$from" "$class" "$pf" ;;
       esac ;;
     *) echo "$MSG_DAMAGED" >&2; return 2 ;;
-  esac
+  esac || return
+  [ -z "$text" ] || printf '%s\n' "$text"
 }
 
 # Appends the prompt to the ledger, then applies [extra filter] to it ($t is the turn).
@@ -278,10 +298,10 @@ m_led_prompt() {   # <kind> <classification> <prompt file> [extra filter]
     '.prompts += [{turn: $t, at: $now, kind: $kind, advance_go: $c.flags.advance_go, text: $p}]'"${4:+ | $4}"
 }
 
-# A new cycle at ARMED, from no cycle or IDLE: a new ledger, a new state.
+# A new cycle at ARMED, from no cycle or IDLE: a new ledger, a new state. CYCLE is its number.
 m_new_cycle() {   # <cwd> <classification> <prompt file>
   stamp
-  CYCLE=$((CYCLE + 1)) TURN=1
+  TURN=1
   led_put -n --arg sid "$SID" --argjson n "$CYCLE" --arg root "$1" --arg now "$NOW" \
     '{v: 1, session: $sid, cycle: $n, started: $now, root: $root, prompts: [],
       questions: [], none: [], playbacks: [], block: null, block_kind: null, ended: null}' || return
@@ -295,16 +315,13 @@ m_new_cycle() {   # <cwd> <classification> <prompt file>
   prune_old
 }
 
-# The prompt joins the cycle: the next turn; its flags merge, and so does its mode for a trigger.
+# The prompt joins the cycle at the next turn (J_MERGE).
 m_merge() {   # <state> <kind> <classification> <prompt file>
   stamp
   TURN=$((TURN + 1))
   m_led_prompt "$2" "$3" "$4" || return
   st_put --arg kind "$2" --argjson c "$3" --argjson t "$TURN" --arg now "$NOW" \
-    '.turn = $t | .updated = $now
-     | reduce ($c.flags | keys_unsorted[]) as $k (.; .flags[$k] = ((.flags[$k] // false) or $c.flags[$k]))
-     | .more_pending = (.more_pending or $c.flags.more)
-     | if $kind == "trigger" and $c.mode == "interview" then .mode = "interview" else . end' || return
+    ".turn = \$t | .updated = \$now | $J_MERGE" || return
   trace "prompt:$2" "$1" "$1" ""
 }
 
@@ -315,19 +332,10 @@ m_release() {   # <state> <classification> <prompt file>
   m_led_prompt release "$2" "$3" '.ended = {how: "released", turn: $t, quote: null}' || return
   st_put --argjson t "$TURN" --arg now "$NOW" '.state = "IDLE" | .turn = $t | .updated = $now' || return
   trace prompt:release "$1" IDLE ""
-  section released
 }
 
-# The sections a trigger injects: core, the mode, then each set flag in the order teach, advance_go, more.
-m_protocol_names() {
-  st_get '"core " + .mode + ([("teach", "advance_go", "more") as $f | select(.flags[$f]) | " " + $f] | add // "")'
-}
-# The protocol for the current cycle, as injected: at most 9,500 characters.
-m_protocol() {
-  local names
-  names=$(m_protocol_names) || return
-  sections 9500 $names
-}
+# The sections the current cycle's trigger injects.
+m_protocol_names() { st_get "$J_NAMES names"; }
 
 # ==== render
 
