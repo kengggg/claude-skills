@@ -45,6 +45,9 @@ use() { # <tool> <tool_input json>: prints deny, allow or pass; the reason is in
 }
 sh_() { use Bash "$(jq -cn --arg c "$1" '{command: $c}')"; }                                  # <command>
 edit() { use Edit "$(jq -cn --arg p "$1" '{file_path: $p, old_string: "a", new_string: "b"}')"; }   # <path>
+stop() { # <last message> [stop_hook_active] [background_tasks json]: prints the exit code; the reason is in $TMP/err
+  jq -cn --arg m "$1" --argjson a "${2:-false}" --argjson bg "${3:-[]}" --arg s "$SID" --arg c "$WORK" '{hook_event_name: "Stop", session_id: $s, cwd: $c, last_assistant_message: $m, stop_hook_active: $a, background_tasks: $bg}' | clarify hook stop >/dev/null 2>"$TMP/err"; echo $?
+}
 
 # Canned payloads (synthetic).
 Q2='{"questions":[
@@ -681,6 +684,45 @@ test_gate_fails_open_on_a_damaged_state_file() {   # Review Focus 3
   printf '{"v":1,"sta' >"$CLARIFY_HOME/sessions/$SID/state.json"
   eq "$(edit "$WORK/a.txt")" pass; has "$(cat "$CLARIFY_HOME/fail.log")" "tool"
   out=$(printf 'not json' | clarify hook tool 2>&1); eq $? 0 exit; eq "$out" "" output
+}
+
+test_stop_passes_without_a_cycle() { new_session; eq "$(stop "all done")" 0 exit; }
+test_stop_refuses_before_asking_at_most_twice() {
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  eq "$(stop "I looked around.")" 2 "first"; eq "$(cat "$TMP/err")" "clarify: the turn cannot end yet. Ask (clarify ask), or declare none (clarify none) and play back (clarify playback)."
+  eq "$(stop "Still nothing." true)" 2 "second"; eq "$(stop "Giving up." true)" 0 "third lets go"
+  has "$(cat "$CLARIFY_HOME/fail.log")" "stop gave up"; has "$(cut -f3 "$CLARIFY_HOME/sessions/$SID/trace.tsv" | tr '\n' ' ')" "stop:refuse stop:refuse stop:giveup"
+  say "hello?" >/dev/null; eq "$(stop "Hi.")" 2 "the count starts again on the next prompt"
+}
+test_stop_lets_a_turn_end_while_a_background_task_runs() {
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  eq "$(stop "Waiting for the search." false '[{"status":"running","command":"rg footer"}]')" 0 exit
+  eq "$(stop "Waiting." false '[{"status":"completed","command":"rg footer"}]')" 2 "a finished task does not count"
+  eq "$(stop "Waiting." false '[{"status":"pending","command":"rg footer"}]')" 0 "a pending task counts"
+}
+test_stop_needs_the_question_block_in_the_last_message() {
+  asked; block=$(c show); fence=$(printf '\140\140\140')
+  eq "$(stop "Here is what I found. Questions below.")" 2 exit; has "$(cat "$TMP/err")" "must contain the question block unchanged"
+  eq "$(stop "$(printf 'I read the layout.\n\n%s' "$block")")" 0 "plain"
+  eq "$(stop "$(printf '%s\n%s\n%s' "$fence" "$(printf '%s' "$block" | sed 's/^/> /')" "$fence")")" 0 "fenced and quoted"
+  eq "$(stop "$(printf '%s' "$block" | sed 's/Which pages should/Which of the pages should/')")" 2 "a reworded question"
+  asked; block=$(c show)   # a fresh turn: the hook refuses at most twice per turn
+  eq "$(stop "$(printf '%s' "$block" | grep -v '(b) keep all')")" 2 "a missing option"
+  eq "$(stop "$(printf '%s\n' "$block" | awk '/\(a\) every page/ {hold = $0; next} {print} /\(b\) only pages/ {print hold}')")" 2 "two option lines swapped"
+  printf '%s' "$block" >"$TMP/msg"; c check-block --message-file "$TMP/msg"; eq $? 0 "check-block yes"
+  printf 'no block here' >"$TMP/msg"; c check-block --message-file "$TMP/msg"; eq $? 1 "check-block no"
+}
+test_stop_needs_the_playback_in_the_turn_that_made_it() {
+  waiting; block=$(c show)
+  eq "$(stop "Done with steps 1 and 2.")" 2 exit; has "$(cat "$TMP/err")" "must contain the playback block unchanged"
+  eq "$(stop "$(printf '%s\n\nSteps 1 and 2 are done.' "$block")")" 0 exit
+  say "go" >/dev/null; c go --quote go >/dev/null; eq "$(stop "Pushed.")" 0 "a later turn does not need the block again"
+  answered; eq "$(stop "Let me think.")" 2 "answering"; has "$(cat "$TMP/err")" "the turn cannot end yet"
+}
+test_stop_fails_open() {
+  new_session; say "Update the footer. ask me questions to clarify" >/dev/null
+  out=$(printf 'not json' | clarify hook stop 2>&1); eq $? 0 exit; eq "$out" "" output
+  printf '{"v":1,"sta' >"$CLARIFY_HOME/sessions/$SID/state.json"; eq "$(stop "x")" 0 "damaged state"
 }
 
 # ---- run ----------------------------------------------------------------------

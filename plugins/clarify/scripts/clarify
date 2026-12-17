@@ -226,6 +226,11 @@ MSG_TOOL_OPEN="clarify: high-risk action (%s) that the playback did not declare.
 MSG_TOOL_SELF="clarify: the hook entry is called by Claude Code only. Use the clarify commands (ask, answer, none, playback, go, drop, show, status)."
 MSG_TOOL_OWN="clarify: its own command"
 
+# The turn-end refusals. None may hold "No such file" or "can't open": Claude Code reads such a stderr as a missing script.
+MSG_STOP_OPEN="clarify: the turn cannot end yet. Ask (clarify ask), or declare none (clarify none) and play back (clarify playback)."
+MSG_STOP_ASKED="clarify: your last message must contain the question block unchanged. Print it with clarify show and output it as the end of your message."
+MSG_STOP_PLAYBACK="clarify: your last message must contain the playback block unchanged. Print it with clarify show and output it."
+
 IFS= read -r -d '' T_SECTIONS <<'JQ' || true
 # protocol.md, cut into its sections and filled in.
 # input: none. $proto: the text of protocol.md. $names: section names, space separated.
@@ -1202,6 +1207,58 @@ m_tool() {   # <tool> <action file> <command>
   printf 'deny\037%s\n' "$reason"
 }
 
+# Whether the stored block of the current cycle is in the message in <file>: prints yes, no or none
+# (no block is stored). Uses contains_block of T_CHECKS. The message is read from the file, never from an argument.
+block_in() {   # <message file>
+  led_get --rawfile m "$1" "$T_CHECKS"'(.block // "") as $b | if $b == "" then "none" else (contains_block($b; $m) | if . then "yes" else "no" end) end'
+}
+
+# The turn-end refusal count of this turn, kept in state.stop. Runs under the lock. Sets STOP_GAVE_UP to
+# 1 when two refusals were already given in this turn (nothing is written then); otherwise records one more.
+m_stop_count() {
+  local line sturn n turn
+  STOP_GAVE_UP=
+  line=$(st_get '(.stop // {}) as $s | [($s.turn | tostring), (($s.refusals // 0) | tostring), (.turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r sturn n turn <<<"$line"
+  case $turn$n in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  [ "$sturn" = "$turn" ] || n=0
+  if [ "$n" -ge 2 ]; then STOP_GAVE_UP=1; return 0; fi
+  st_put --argjson t "$turn" --argjson n "$((n + 1))" '.stop = {turn: $t, refusals: $n}'
+}
+
+# May the turn end? <message file> holds the last message; <background> is yes when a background task is
+# running. Prints pass or refuse<US><reason>. Reads the state without the lock; with no cycle or in IDLE it
+# writes nothing. A refusal is counted first (twice per turn at most), then given; the third time it gives up.
+m_stop() {   # <message file> <background: yes|no>
+  local st pb line need= reason kind
+  [ -e "$S/state.json" ] || { echo pass; return 0; }
+  line=$(st_get '[.state, (.turn | tostring), (.playback_turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r st TURN pb <<<"$line"
+  case $TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  case $st in
+    IDLE) echo pass; return 0 ;;
+    ARMED | ANSWERING)
+      [ "$2" != yes ] || { echo pass; return 0; }
+      reason=$MSG_STOP_OPEN; kind=ask ;;
+    ASKED) need=1; reason=$MSG_STOP_ASKED; kind=question ;;
+    WAITING | OPEN)
+      [ "$pb" = "$TURN" ] || { echo pass; return 0; }
+      need=1; reason=$MSG_STOP_PLAYBACK; kind=playback ;;
+    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+  esac
+  if [ -n "$need" ]; then
+    case $(block_in "$1") in yes | none) echo pass; return 0 ;; no) ;; *) return 2 ;; esac
+  fi
+  locked m_stop_count || return
+  if [ -n "$STOP_GAVE_UP" ]; then
+    fail_log "hook stop" "stop gave up"
+    trace stop:giveup "$st" "$st" "$kind"
+    echo pass; return 0
+  fi
+  trace stop:refuse "$st" "$st" "$kind"
+  printf 'refuse\037%s\n' "$reason"
+}
+
 # ==== render
 
 # The three status lines, from the state and the current ledger.
@@ -1323,7 +1380,36 @@ h_tool() {
     allow) a_allow "$reason" ;;
   esac
 }
-h_stop() { :; }   # no turn-end check yet: every turn may end
+
+# Reads a stop hook's JSON on stdin into H_SID and H_BG (yes when a background task is running), and writes
+# the last message, byte for byte, to $H_DIR/message. An entry of background_tasks describes one task in
+# flight; its status is not documented, so it counts unless it names an end. stop_hook_active decides
+# nothing: the refusal count in the state file is the limit.
+a_stop() {
+  local prog
+  prog='def field: tostring | if test("[\n\u001f]") then error("a hook field holds a line break") else . end;
+([(.session_id // "" | field),
+  ([(.background_tasks // [] | if type == "array" then .[] else empty end)
+    | select((type == "object" | not) or (((.status // "") | tostring | ascii_downcase) as $s
+        | ["completed", "failed", "killed", "cancelled", "canceled", "stopped", "done"] | index($s) | not))]
+   | if length > 0 then "yes" else "no" end)] | join("\u001f"))
++ "\n" + (.last_assistant_message // "" | tostring)'
+  jq -j "$prog" >"$H_DIR/read" 2>/dev/null || { echo "clarify: the stop hook input cannot be read" >&2; return 1; }
+  IFS=$'\037' read -r H_SID H_BG <"$H_DIR/read" || return 1
+  tail -n +2 "$H_DIR/read" >"$H_DIR/message"
+}
+
+# A refusal goes out on stderr, status 10 for hook_run (exit 2).
+a_refuse_stop() { printf '%s\n' "$1"; return 10; }   # <reason>
+
+h_stop() {
+  local line decision reason
+  a_stop || return
+  use_session "$H_SID" || return
+  line=$(m_stop "$H_DIR/message" "$H_BG") || return
+  IFS=$'\037' read -r decision reason <<<"$line"
+  [ "$decision" != refuse ] || a_refuse_stop "$reason"
+}
 
 # The hooks fail open. A handler runs in a subshell with its output captured:
 # status 0 prints that output; status 10 is a Stop refusal (the text goes to
@@ -1378,7 +1464,7 @@ usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
   echo "commands: ask, answer, none [--reason <text>], playback, go [--quote <text>], drop [--quote <text>]," >&2
   echo "          show, status [--trace], protocol [--section <name>], classify, hook <prompt|tool|stop>," >&2
-  echo "          toolclass [--tmpdir <dir>] [--home <dir>]" >&2
+  echo "          check-block --message-file <file>, toolclass [--tmpdir <dir>] [--home <dir>]" >&2
 }
 
 # The class of one normalised action, read as JSON on stdin: {"class":..,"categories":[..]}.
@@ -1452,15 +1538,24 @@ cmd_show() {
   printf '%s\n' "$block"
 }
 
+# Exit 0 when the stored block is in the message file, 1 when it is not or no block is stored; prints nothing.
+cmd_check_block() {   # <message file>
+  local r
+  [ -f "$1" ] && [ -r "$1" ] || { echo "clarify: cannot read the message file" >&2; return 2; }
+  [ -e "$S/state.json" ] || return 1
+  r=$(block_in "$1") || return 2
+  [ "$r" = yes ]
+}
+
 main() {
-  local cmd=${1:-} sid= sect= reason= has_reason= quote= has_quote= with_trace=
+  local msgfile= cmd=${1:-} sid= sect= reason= has_reason= quote= has_quote= with_trace=
   if [ -z "$cmd" ]; then usage; return 2; fi
   shift
   case $cmd in
     hook) hook_run "${1:-}"; return ;;
     classify) classify_prompt; return ;;
     toolclass) cmd_toolclass "$@"; return ;;
-    ask | answer | none | playback | go | drop | show | status | protocol) ;;
+    ask | answer | none | playback | go | drop | show | status | protocol | check-block) ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
       usage
@@ -1474,12 +1569,14 @@ main() {
       --quote)
         [ $# -ge 2 ] && { [ "$cmd" = go ] || [ "$cmd" = drop ]; } || { usage; return 2; }
         quote=$2; has_quote=1; shift 2 ;;
+      --message-file) [ $# -ge 2 ] && [ "$cmd" = check-block ] || { usage; return 2; }; msgfile=$2; shift 2 ;;
       --trace) [ "$cmd" = status ] || { usage; return 2; }; with_trace=trace; shift ;;
       *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
     esac
   done
   cmd_session "$sid" || return 2
   case $cmd in
+    check-block) [ -n "$msgfile" ] || { usage; return 2; }; cmd_check_block "$msgfile"; return ;;
     ask) m_ask ;;
     answer) m_answer ;;
     none)
