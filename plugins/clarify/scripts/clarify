@@ -127,7 +127,7 @@ JQ
 
 IFS= read -r -d '' T_QBLOCK <<'JQ' || true
 # The question block of round $round. input: the ledger. $mode: gate or interview.
-def field($label; $v): if $v == null or $v == "" then empty else "   \($label): \($v)" end;
+def field($name; $v): if $v == null or $v == "" then empty else "   \($name): \($v)" end;
 def one($round):
   "\(.n). \(.text)\(if .combinable then " (options can be combined)" else "" end)\(if .round < $round then " (asked before)" else "" end)",
   field("Found"; .found),
