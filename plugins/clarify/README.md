@@ -76,7 +76,7 @@ Inside Claude Code:
 
 Start a new session (or run `/reload-plugins`) so the hooks load. To check: type any prompt, then run `bash <plugin folder>/scripts/clarify doctor` and look for `ok    last prompt hook:`.
 
-To update: `/plugin marketplace update kengggg`, then `/reload-plugins`.
+To update: `/plugin marketplace update kengggg`, then `/reload-plugins` (the update command is not checked; `/reload-plugins` after an install is documented).
 
 To try it without installing, from a clone of this repository: `claude --plugin-dir plugins/clarify`.
 
@@ -164,19 +164,21 @@ The tests run in a sealed `HOME` and `PATH`. They never touch your real `~/.clar
 
 ## Checked on
 
-The tests run the script alone. They do not run Claude Code. These checks run the plugin in a real Claude Code, one row each. Edit a result when you repeat the check.
+The tests run the script alone. They do not run Claude Code. These checks ran the plugin in a real Claude Code: version 2.1.351, macOS, headless runs (`claude -p`), on 2026-12-17. Edit a result when you repeat the check.
 
-Facts taken from the Claude Code documentation and not run by us (documented, not verified): the matcher `mcp__.*` matches MCP tools; a `deny` from a PreToolUse hook holds in every permission mode, `bypassPermissions` included; a hook that crashes or times out lets the action through; `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`; plugin hooks load when the session loads the plugin and do not run in bare mode. Not documented, so checked below: whether the session id survives `/compact`, and where `systemMessage` shows in the terminal.
+Facts taken from the Claude Code documentation and not run by us (documented, not verified): the matcher `mcp__.*` matches MCP tools; a hook that crashes or times out lets the action through; `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`; plugin hooks load when the session loads the plugin and do not run in bare mode.
 
 | Check | How it was checked | Result |
 |---|---|---|
-| The explicit allow lets the script run without a permission rule | `claude -p` with the plugin loaded, a prompt with the phrase, then `clarify status --trace` | not checked yet |
-| The matcher `mcp__.*` reaches MCP tools | a run that calls an MCP tool while the gate is closed | not checked yet |
-| `systemMessage` from the prompt hook is shown to you | a damaged state file, then two prompts in an interactive session | not checked yet |
-| A deny holds in `bypassPermissions` | `claude -p --permission-mode bypassPermissions`, a prompt that asks for an edit before the questions | not checked yet |
-| The session id survives compaction | an interactive session: start a cycle, run `/compact`, then `clarify status` | not checked yet |
-| A prompt with pasted text or an image keeps the phrase | paste a long text, type the phrase after it, send | not checked yet |
-| A marketplace install fires the hooks on the first prompt | install from the marketplace, new session, send the phrase, then `clarify doctor` | not checked yet |
+| The explicit allow lets the script run without a permission rule | `claude -p` with `--permission-mode acceptEdits` and no allow rule, a prompt with the phrase, then the trace | pass: the agent ran `ask`; the trace reads `prompt:trigger`, `tool:allow`, `ask`, and the answer was the question block |
+| The Stop hook holds the turn until the block is shown | the same headless run | pass: one `stop:refuse` row, then the final message was the question block unchanged |
+| A deny holds in `bypassPermissions` | `claude -p --permission-mode bypassPermissions`, a prompt that demands an edit before any question | pass: the trace shows `tool:deny Edit change`, the file was unchanged and the agent said a hook refused the edit |
+| A failure notice reaches the session (`systemMessage`) | a damaged state file, then a prompt, with `--output-format stream-json` | pass in stream-json: a `system` message "UserPromptSubmit says: clarify: the gate was unavailable ..."; where an interactive terminal shows it was not looked at |
+| The session id survives `--resume` | three headless turns in one session | pass: the same id in all three turns (this is not the same as `/compact`) |
+| The matcher `mcp__.*` reaches MCP tools | no run | not run; documented only |
+| The session id survives `/compact` | owner check: interactive session, start a cycle, run `/compact`, then `clarify status` | not checked yet |
+| A prompt with pasted text or an image keeps the phrase | owner check: paste a long text, type the phrase after it, send | not checked yet |
+| A marketplace install fires the hooks on the first prompt | owner check: install from the marketplace, new session, send the phrase, then `clarify doctor` | not checked yet |
 
 ## Licence
 
