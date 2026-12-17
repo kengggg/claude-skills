@@ -175,3 +175,14 @@ none	-	mcp	mcp__ci__get_run_logs
 none	-	mcp	mcp__mail__list_labels_set
 high	delete	mcp	mcp__x__get_and_delete
 change	-	mcp	mcp__ci__start_job
+high	push	shell	cat <<E\nE\ngit push\nE
+high	push	shell	cat <<<E\ngit push\nE
+high	push	shell	echo $((1<<E))\ngit push\nE
+high	push	shell	echo "a <<E b"\ngit push\nE
+high	push	shell	echo \\<<E\ngit push\nE
+high	push	shell	cat <<E-F\nx\nE-F\ngit push\nE
+high	push	shell	bash <<'E'\ngit push\nE
+high	push	shell	cat <<'E' | sh\ngit push\nE
+high	delete	shell	eval "$(cat <<E\nrm -rf src\nE\n)"
+change	-	shell	git commit -m "$(cat <<'EOF'\nfix the footer\n\ngit push comes later\nEOF\n)"
+high	send	shell	gh pr create --title footer --body "$(cat <<'EOF'\nrm -rf is not used\ngit push origin main\nEOF\n)"

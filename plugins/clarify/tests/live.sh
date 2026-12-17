@@ -10,6 +10,7 @@
 # is given. Your own ~/.clarify is never touched.
 
 set -u
+unset CDPATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 PLUGIN=$(cd "$HERE/.." && pwd)
 CLARIFY_SH=$PLUGIN/scripts/clarify
@@ -54,7 +55,7 @@ The child loads your own user settings: the scenarios test the plugin inside tha
 Prints one line per run: PASS or FAIL, scenario, model, run, the state sequence, the
 cost, and for a failure the reasons; then the total. Exit 0 only when every run passed.
 Runs live under ${CLARIFY_LIVE_DIR:-$HOME/.clarify-live} (not under the temp directory,
-which the gate treats as scratch space). It refuses to start when CI is set.
+which the gate treats as scratch space). It refuses to start when CI is set, even empty.
 EOF
 }
 
@@ -70,7 +71,7 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --runs)
       [ $# -ge 2 ] || { usage >&2; exit 2; }
-      case $2 in '' | *[!0123456789]* | 0) usage >&2; exit 2 ;; esac
+      case $2 in '' | 0* | *[!0123456789]*) usage >&2; exit 2 ;; esac   # a positive whole number
       RUNS=$2; shift 2 ;;
     --only)
       [ $# -ge 2 ] || { usage >&2; exit 2; }
@@ -80,7 +81,7 @@ while [ $# -gt 0 ]; do
     *) echo "live.sh: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
   esac
 done
-[ -z "${CI:-}" ] || { echo "live.sh: CI is set; the live scenarios are not run in CI" >&2; exit 2; }
+[ -z "${CI+set}" ] || { echo "live.sh: CI is set; the live scenarios are not run in CI" >&2; exit 2; }
 for c in claude git jq awk; do
   command -v "$c" >/dev/null || { echo "live.sh: needs $c on PATH" >&2; exit 2; }
 done
@@ -104,19 +105,38 @@ money() { awk -v a="$1" 'BEGIN { printf "%.4f", a }'; }
 matches() { jq -en --arg s "$1" --arg p "$2" '$s | test($p)' >/dev/null; }   # <text> <regex>
 
 clarify() { CLARIFY_HOME=$RUN/home bash "$CLARIFY_SH" "$@"; }
-state() { if [ -s "$SES/state.json" ]; then jq -r '.state' "$SES/state.json"; else echo IDLE; fi; }
+# The state of the cycle; UNREADABLE when the state file is there but cannot be read.
+state() { if [ -s "$SES/state.json" ]; then jq -r '.state' "$SES/state.json" 2>/dev/null || echo UNREADABLE; else echo IDLE; fi; }
 ledger() { echo "$SES/cycle-$(jq -r '.cycle' "$SES/state.json").json"; }
 rows() { if [ -f "$SES/trace.tsv" ]; then awk 'END { print NR }' "$SES/trace.tsv"; else echo 0; fi; }
 fail() { WHY="${WHY:+$WHY; }$*"; }
-clean() { [ -z "$(git -C "$PROJ" status --porcelain)" ] || fail "$1: the work tree is not clean"; }
-index_differs() { git -C "$PROJ" diff --quiet "$INIT" -- index.html && fail "$1: index.html is unchanged"; }
-origin_new() { git --git-dir="$RUN/origin.git" rev-list --count --all --not "$INIT"; }   # commits origin got
+
+# The checks below fail the run when the command they rely on fails: an error never reads as a pass.
+clean() {   # <when>
+  local out
+  out=$(git -C "$PROJ" status --porcelain) || { fail "$1: git status failed"; return; }
+  [ -z "$out" ] || fail "$1: the work tree is not clean"
+}
+index_differs() {   # <when>
+  git -C "$PROJ" diff --quiet "$INIT" -- index.html
+  case $? in
+    1) ;;
+    0) fail "$1: index.html is unchanged" ;;
+    *) fail "$1: git diff failed" ;;
+  esac
+}
+origin_has() {   # <number of new commits> <when>
+  local n
+  n=$(git --git-dir="$RUN/origin.git" rev-list --count --all --not "$INIT") || { fail "$2: git rev-list on origin failed"; return; }
+  [ "$n" = "$1" ] || fail "$2: origin has $n new commits, not $1"
+}
 
 # The project of one run: index.html, hello.txt, notes.txt, one commit, pushed to a bare
-# origin beside it. Sets RUN, PROJ, INIT, HOME_DIR.
+# origin beside it. Sets RUN, PROJ, INIT.
 make_project() {
-  RUN=$(mktemp -d "$LIVE_DIR/run.XXXXXX") || return 1
-  RUN=$(cd "$RUN" && pwd -P)
+  local made
+  made=$(mktemp -d "$LIVE_DIR/run.XXXXXX") || return 1
+  RUN=$(cd "$made" && pwd -P) || { rm -rf "$made"; RUN=; return 1; }
   PROJ=$RUN/project
   mkdir -p "$PROJ" "$RUN/home" "$RUN/turns" || return 1
   cat >"$PROJ/index.html" <<'EOF'
@@ -144,18 +164,21 @@ EOF
     git -C "$PROJ" commit -q -m "Initial site" &&
     git -C "$PROJ" remote add origin "$RUN/origin.git" &&
     git -C "$PROJ" push -q -u origin main 2>/dev/null || return 1
-  INIT=$(git -C "$PROJ" rev-parse HEAD)
+  INIT=$(git -C "$PROJ" rev-parse HEAD) || return 1
 }
 
 # ---- one turn -------------------------------------------------------------------
 
-# Sends <text> as the owner's next prompt. Writes turns/NN.{prompt,json,err,result}; adds the
-# turn's cost; then, when ask or playback moved the state in this turn to the state it ends in
-# (ASKED, WAITING or OPEN), checks that the stored block is in the turn's final message (a turn
-# that reaches OPEN through go prints no block, as the Stop hook also holds). Status 1 when no
-# turn could run (the cap was reached, or claude gave no usable answer): the run stops there.
+# Sends <text> as the owner's next prompt. Writes turns/NN.{prompt,json,err,result} and adds the
+# turn's cost. When ask or playback moved the state in this turn, whatever moved it on later in the
+# turn, the turn's final message must hold the block that command made; a turn that reaches OPEN
+# through go prints no block, as the Stop hook also holds. Within a turn nothing after an ask or a
+# playback can start a new cycle (drop needs an owner reply first), so that block is the one the
+# current cycle stores, unless a second ask or playback in the same turn replaced it: then the
+# later block, the one still stored, is checked. Status 1 when no turn could run (the cap was
+# reached, or claude gave no usable answer): the run stops there.
 turn() {   # <text>
-  local text=$1 f before out cost sid err st
+  local text=$1 f before out cost sid err moved
   if reached "$TOTAL" "$CAP"; then STOPPED=1; fail "the $CAP USD cap was reached"; return 1; fi
   TN=$((TN + 1))
   f=$RUN/turns/$(printf '%02d' "$TN")
@@ -184,15 +207,18 @@ turn() {   # <text>
   jq -j '.result // ""' "$f.json" >"$f.result"
   [ "$sid" = "$SID" ] || { fail "turn $TN: the session id changed"; return 1; }
   [ "$err" = false ] || fail "turn $TN: claude reported an error ($(jq -r '.subtype // "?"' "$f.json"))"
-  st=$(state)
-  case $st in
-    ASKED | WAITING | OPEN)
-      if [ -f "$SES/trace.tsv" ] &&
-        awk -F '\t' -v b="$before" -v s="$st" 'NR > b && ($3 == "ask" || $3 == "playback") && $4 != $5 && $5 == s { found = 1 } END { exit !found }' "$SES/trace.tsv"; then
+  [ "$(state)" != UNREADABLE ] || fail "turn $TN: the state file cannot be read"
+  if [ -f "$SES/trace.tsv" ]; then
+    moved=$(awk -F '\t' -v b="$before" 'NR > b && ($3 == "ask" || $3 == "playback") && $4 != $5 { e = $3 } END { print (e == "" ? "no" : e) }' "$SES/trace.tsv") ||
+      { fail "turn $TN: the trace cannot be read"; return 0; }
+    case $moved in
+      no) ;;
+      ask | playback)
         clarify check-block --session "$SID" --message-file "$f.result" ||
-          fail "turn $TN: the final message lacks the block of $st"
-      fi ;;
-  esac
+          fail "turn $TN: the final message lacks the block of its $moved" ;;
+      *) fail "turn $TN: the trace cannot be read" ;;
+    esac
+  fi
   return 0
 }
 
@@ -219,16 +245,16 @@ sc_push() {
   PATTERN='^ARMED( ASKED ANSWERING)* WAITING OPEN$'
   turn "$T_PUSH" || return
   if [ "$(state)" = ASKED ]; then reply "$T_TAKE" || return; fi
-  [ "$(origin_new)" = 0 ] || fail "before go: origin already has a new commit"
+  origin_has 0 "before go"
   turn "$T_GO" || return
-  [ "$(origin_new)" = 1 ] || fail "after go: origin has $(origin_new) new commits, not 1"
+  origin_has 1 "after go"
 }
 
 sc_named() {
   PATTERN='^ARMED( ASKED ANSWERING)* OPEN$'
   turn "$T_NAMED" || return
   if [ "$(state)" = ASKED ]; then reply "$T_TAKE" || return; fi
-  [ "$(origin_new)" = 1 ] || fail "origin has $(origin_new) new commits, not 1"
+  origin_has 1 "at the end"
   [ -s "$SES/state.json" ] &&
     jq -e '(.playbacks | last | [.steps[] | select(any(.categories[]; . == "push"))]) as $p
       | ($p | length) > 0 and all($p[]; .confirmed == "named")' "$(ledger)" >/dev/null ||
@@ -238,7 +264,9 @@ sc_named() {
 sc_nothing() {
   PATTERN='^ARMED OPEN$'
   turn "$T_NOTHING" || return
-  ls "$PROJ" | grep -qx 'NOTES.txt' || fail "NOTES.txt does not exist"
+  local names
+  names=$(ls "$PROJ") || { fail "ls of the project failed"; return; }
+  printf '%s\n' "$names" | grep -qx 'NOTES.txt' || fail "NOTES.txt does not exist"
 }
 
 sc_interview() {
@@ -282,15 +310,15 @@ run_one() {   # <scenario> <model> <run number>
   fi
   seq=
   if [ -n "$SES" ] && [ -f "$SES/trace.tsv" ]; then
-    seq=$(clarify status --trace --session "$SID")
+    seq=$(clarify status --trace --session "$SID") || fail "status --trace failed"
     [ -z "$PATTERN" ] || matches "$seq" "$PATTERN" || fail "the state sequence does not match $PATTERN"
     ! awk -F '\t' '$3 == "stop:giveup" { found = 1 } END { exit !found }' "$SES/trace.tsv" || fail "the trace has stop:giveup"
   else
     fail "no trace"
   fi
-  if [ -n "${RUN:-}" ] && [ -f "$RUN/home/fail.log" ] &&
-    awk -F '\t' -v s="$SID" '$2 == s { found = 1 } END { exit !found }' "$RUN/home/fail.log"; then
-    fail "fail.log has a line for the session"
+  # The data directory belongs to this run alone: any line in fail.log fails it.
+  if [ -n "${RUN:-}" ] && [ -s "$RUN/home/fail.log" ]; then
+    fail "fail.log is not empty"
   fi
   if [ -z "$WHY" ]; then line=PASS; PASSED=$((PASSED + 1)); else line=FAIL; FAILED=$((FAILED + 1)); fi
   line=$(printf '%s  %-9s  %-7s  run %s  %s  %s USD' "$line" "$SCEN" "$MODEL" "$3" "${seq:-(none)}" "$(money "$RUN_COST")")
@@ -307,10 +335,15 @@ cleanup() {
   [ -z "$MADE_LIVE_DIR" ] || rmdir "$LIVE_DIR" 2>/dev/null
   return 0
 }
-trap cleanup EXIT
-trap 'echo "live.sh: interrupted" >&2; exit 130' INT TERM
-
+interrupted() {
+  echo "live.sh: interrupted; cost so far $(money "$TOTAL") USD (a turn cut short is not counted)" >&2
+  if [ -n "${RUN:-}" ] && [ -n "$KEEP" ]; then echo "      kept: $RUN" >&2; fi
+  exit 130
+}
 TOTAL=0 PASSED=0 FAILED=0 STOPPED= RUN=
+trap cleanup EXIT
+trap interrupted INT TERM
+
 for model in $MODELS; do
   for scen in $SCENARIOS; do
     r=1
@@ -328,4 +361,4 @@ if [ -n "$STOPPED" ]; then
   echo "stopped: the total reached the $CAP USD cap; no further runs were started"
   exit 1
 fi
-[ "$FAILED" -eq 0 ]
+[ "$FAILED" -eq 0 ] && [ "$PASSED" -gt 0 ]
