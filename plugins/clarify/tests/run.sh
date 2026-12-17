@@ -752,6 +752,16 @@ test_structure_no_shortcut_commands() {
   for cmd in off open unlock skip release confirm; do out=$(clarify "$cmd" 2>&1); eq $? 2 "exit of '$cmd'"; has "$out" "unknown command"; done
 }
 
+# ---- docs ---------------------------------------------------------------------
+
+test_docs_readmes_name_the_install_and_the_limits() {
+  r=$(cat "$ROOT/README.md"); p=$(cat "$PLUGIN/README.md")
+  has "$r" "[\`clarify\`](plugins/clarify/)"; has "$r" "/plugin marketplace add kengggg/claude-skills"; has "$r" "/plugin install clarify@kengggg"
+  has "$r" "ln -s ~/claude-skills/skills/relay ~/.claude/skills/relay"   # relay's install is untouched
+  for phrase in "ask me questions to clarify" "clarify off" "skip the questions" "stop asking" "not a sandbox" "~/.clarify" "doctor" "jq"; do has "$p" "$phrase"; done
+  eq "$(grep -c '/Users/' "$ROOT/README.md" "$PLUGIN/README.md" "$PLUGIN/protocol.md" "$PLUGIN/skills/clarify/SKILL.md" | awk -F: '{s += $2} END {print s}')" 0 "absolute home paths"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 ran=0
