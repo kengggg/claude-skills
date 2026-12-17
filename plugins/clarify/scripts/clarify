@@ -43,7 +43,7 @@ classify_prompt() { jq -Rs "$T_CLASSIFY"; }
 IFS= read -r -d '' T_SECTIONS <<'JQ' || true
 # protocol.md, cut into its sections and filled in.
 # input: none. $proto: the text of protocol.md. $names: section names, space separated.
-# $cap: the most characters to print (0: no limit). The other variables fill the placeholders.
+# The other variables fill the placeholders.
 # A section starts after its line "<!-- section: <name> -->" and runs to the next one.
 def sections:
   reduce (split("\n")[]) as $l ({cur: null, out: {}};
@@ -59,6 +59,18 @@ def fill($v):
   | $parts[0] + ([$parts[1:][] | . as $p
       | ([$v | to_entries[] | . as $e | select($e.value != "" and ($p | startswith($e.key + "}}")))] | first) as $e
       | if $e then $e.value + ($p | ltrimstr($e.key + "}}")) else "{{" + $p end] | add // "");
+($proto | sections) as $s
+| [$names | split(" ")[] | select(. != "")
+   | $s[.] // ("clarify: unknown section '" + . + "'\n" | halt_error(1))]
+| join("\n\n")
+| fill({CMD: $CMD, SID: $SID, CYCLE: $CYCLE, OPEN: $OPEN, STEPS: $STEPS, BLOCK: $BLOCK, COUNT: $COUNT, LAST: $LAST})
+JQ
+
+# The text injected for an owner's prompt. input: none. $lead: the failure notice,
+# or empty. $text: the text of the prompt table's row, or empty.
+IFS= read -r -d '' J_INJECT <<'JQ' || true
+# The two texts, joined by a blank line when both are there.
+def inject: [$lead, $text] | map(select(. != "")) | join("\n\n");
 # Keeps the text within $n characters: drops lines from the end and says so.
 def cap($n):
   if length <= $n then .
@@ -69,13 +81,42 @@ def cap($n):
         else .full = true end)
     | .out + $c
   end;
-($proto | sections) as $s
-| [$names | split(" ")[] | select(. != "")
-   | $s[.] // ("clarify: unknown section '" + . + "'\n" | halt_error(1))]
-| join("\n\n")
-| fill({CMD: $CMD, SID: $SID, CYCLE: $CYCLE, OPEN: $OPEN, STEPS: $STEPS, BLOCK: $BLOCK, COUNT: $COUNT, LAST: $LAST})
-| if $cap > 0 then cap($cap) else . end
 JQ
+# The most characters the hook injects (the limit is 10,000; the tests hold it to this).
+INJECT_CAP=9500
+
+IFS= read -r -d '' T_CHECKS <<'JQ' || true
+# Shared text checks. Uses only jq 1.6 functions.
+# norm: trim, and collapse every run of white space (line breaks included) to one space.
+def norm: gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+# lines: the non-empty lines of a text, each trimmed with runs of spaces and tabs collapsed.
+def lines: [ splits("\\r?\\n") | gsub("[ \\t]+"; " ") | sub("^ "; "") | sub(" $"; "") | select(. != "") ];
+# contains_block($block; $message): every non-empty line of $block is found inside a line of $message,
+# on strictly later lines each time. Text around or between the lines is allowed.
+def contains_block($block; $message):
+  ($message | lines) as $m
+  | reduce ($block | lines)[] as $b ({at: 0, ok: true};
+      if .ok | not then .
+      else (.at as $from | [ range($from; $m | length) | select($m[.] | contains($b)) ] | first) as $hit
+        | if $hit == null then .ok = false else .at = $hit + 1 end
+      end)
+  | .ok;
+# quote_in($quote; $prompt): the quote is in the prompt word for word, ignoring only white-space differences.
+# A one-character quote counts only when it is the whole prompt.
+def quote_in($quote; $prompt):
+  ($quote | norm) as $q | ($prompt | norm) as $p
+  | ($q | length) > 0 and ($p | contains($q)) and (($q | length) >= 2 or $q == $p);
+# said_in($said; $prompt): the owner's words for an answer are in the prompt, ignoring only white-space differences.
+# One character is enough here: "a" is an ordinary answer, and recording an answer loosens nothing.
+def said_in($said; $prompt):
+  ($said | norm) as $q | ($prompt | norm) as $p
+  | ($q | length) > 0 and ($p | contains($q));
+JQ
+
+# Whether the words in <quote file> are in <prompt file>: quote_ok for words that
+# loosen the gate (go, drop, named_quote), said_ok for the owner's words of an answer.
+quote_ok() { jq -en --rawfile q "$1" --rawfile p "$2" "$T_CHECKS"' quote_in($q; $p)' >/dev/null 2>&1; }   # <quote file> <prompt file>
+said_ok() { jq -en --rawfile q "$1" --rawfile p "$2" "$T_CHECKS"' said_in($q; $p)' >/dev/null 2>&1; }     # <said file> <prompt file>
 
 MSG_DAMAGED="clarify: the state of this session cannot be read. Run: clarify doctor"
 # The failure notice: how many failures, the newest as "<where>: <message>", this script's path.
@@ -83,9 +124,11 @@ MSG_NOTICE='clarify: the gate was unavailable %s time(s) since your last message
 
 IFS= read -r -d '' T_ASK <<'JQ' || true
 # A round of questions: checks the payload (the input) and makes the ledger's new questions list.
-# $l: the ledger (slurped). $round: the round being asked. $replace: true when the questions first
-# asked in this round are replaced. $mode: gate or interview. $teach: the teach flag.
-# Prints the new list, or the refusal (one line, "clarify: ...") on stderr with status 1.
+# $l: the ledger (slurped). $from: the state ask runs in. $round: the round being asked (in
+# ASKED the current one, whose new questions are replaced). $answers: answers_this_reply.
+# $mode: gate or interview. $teach: the teach flag.
+# Prints {questions: <the new list>, new: <how many new questions>}, or the refusal
+# (one line, "clarify: ...") on stderr with status 1.
 def nonempty: type == "string" and test("\\S");
 def text_or_null: if nonempty then . else null end;
 def qerr($n; $need):
@@ -100,33 +143,63 @@ def qerr($n; $need):
     elif ([.options[] | .text | nonempty | not] | any) then $p + "every option needs text"
     elif ([.options[] | select(.recommended == true)] | length) > 1 then $p + "mark one option recommended, not several"
     elif ([.options[] | select(.recommended == true)] | length) == 0 and (.no_recommendation | nonempty | not) then $p + "mark one option recommended, or give no_recommendation"
+    elif ([.options[] | select(.recommended == true)] | length) == 1 and (.no_recommendation | nonempty) then $p + "mark one option recommended, or give no_recommendation"
     else teach end;
+# Why question $n cannot be carried, or null. $q: the question in the ledger, or null.
+def carry_err($n; $q):
+  "question \($n) cannot be carried" as $p
+  | if $q == null then $p + " (there is no such question)"
+    elif $q.status != "open" and $q.status != "parked" then $p + " (it is \($q.status))"
+    elif $from == "ASKED" and $q.round == $round then $p + " (it is new in this round)"
+    else null end;
+# A question shown again in this round. $raise: whether shown goes up.
+def again($raise): .status = "open" | .last_round = $round | if $raise then .shown += 1 else . end;
+def refuse($m): "clarify: " + $m + "\n" | halt_error(1);
 . as $in
 | $l[0].questions as $old
-| (if $replace then [$old[] | select(.round != $round)] else $old end) as $kept
+| ($in.carry // []) as $carry
+| ($from == "ASKED") as $replace
+# The owner asked back: their latest reply recorded no answer (rule 2).
+| ($from == "ANSWERING" and $answers == 0) as $askedback
+| if ($carry | type) != "array" or ([$carry[] | type != "number"] | any) then refuse("carry must be a list of question numbers")
+  else ([$carry[] as $n | carry_err($n; [$old[] | select(.n == $n)] | first)] | map(select(. != null)) | .[0]) as $e
+    | if $e != null then refuse($e) else . end
+  end
+# What is shown again, assumed or parked (in ASKED rules 2 and 3 were applied by the first ask of the turn).
+# When the owner asked back, no question's shown goes up, a carried one included.
+| [(if $replace then $old[] | select(.round != $round) else $old[] end)
+   | . as $q
+   | if any($carry[]; . == $q.n) then (if $replace and .last_round == $round then . else again($askedback | not) end)
+     elif .status != "open" or $from != "ANSWERING" then .
+     elif $askedback then again(false)
+     elif ([(.options // [])[] | select(.recommended)] | length) > 0 then .status = "assumed"
+     elif .shown < 2 then again(true)
+     else .status = "parked" end] as $kept
 | ([$kept[] | select(.last_round == $round)] | length) as $again
 | $in.questions as $new
 | ([$kept[].n] | max // 0) as $base
 | ($mode == "interview" or $teach) as $need
-| (if $mode == "interview" then
+| (if $from == "ANSWERING" and ($new | length) == 0 and $again == 0 then "nothing to ask. Next: playback"
+   elif $mode == "interview" then
      (if ($new | length) + $again != 1 then "an Interview round takes exactly 1 question" else null end)
    elif ($new | length) > 7 or (($new | length) + $again < 1) or (($new | length) == 0 and $again == 0) then
      "a Gate round takes 1 to 7 questions (not counting those shown again)"
    else null end) as $count
 | ([range(0; $new | length) as $i | $new[$i] | qerr($base + $i + 1; $need)] | map(select(. != null)) | .[0]) as $bad
 | ($count // $bad) as $err
-| if $err != null then ("clarify: " + $err + "\n" | halt_error(1))
-  else $kept + [range(0; $new | length) as $i | $new[$i] | {
+| if $err != null then refuse($err)
+  else {new: ($new | length), questions: ($kept + [range(0; $new | length) as $i | $new[$i] | {
       n: ($base + $i + 1), round: $round, last_round: $round, shown: 1, status: "open",
       text: .text, why: .why, found: (.found | text_or_null), explain: (.explain | text_or_null), example: (.example | text_or_null),
       open: (.open == true), combinable: (.combinable == true),
       options: (if .open == true then null else [.options[] | {key: .key, text: .text, recommended: (.recommended == true)}] end),
-      no_recommendation: (.no_recommendation | text_or_null), said: null, reading: null}]
+      no_recommendation: (.no_recommendation | text_or_null), said: null, reading: null}])}
   end
 JQ
 
 IFS= read -r -d '' T_QBLOCK <<'JQ' || true
 # The question block of round $round. input: the ledger. $mode: gate or interview.
+# $open: true to show only the questions still open (the owner asked to see them again).
 def field($name; $v): if $v == null or $v == "" then empty else "   \($name): \($v)" end;
 def one($round):
   "\(.n). \(.text)\(if .combinable then " (options can be combined)" else "" end)\(if .round < $round then " (asked before)" else "" end)",
@@ -137,7 +210,7 @@ def one($round):
   ((.options // [])[] | "   (\(.key)) \(.text)\(if .recommended then "  [recommended]" else "" end)"),
   field("No recommendation"; .no_recommendation),
   (if .open then "   (answer in your own words)" else empty end);
-[.questions[] | select(.last_round == $round)] as $qs
+[.questions[] | select(.last_round == $round and (($open | not) or .status == "open"))] as $qs
 | (($qs | map(select(.round < $round)) | sort_by(.n)) + ($qs | map(select(.round >= $round)) | sort_by(.n))) as $ordered
 | ["Questions (clarify \(.cycle), round \($round))", ""]
   + [$ordered[] | one($round)]
@@ -145,6 +218,52 @@ def one($round):
           then "Reply with a letter or your own words, or say \"not sure yet\". Ask back anything that is unclear."
           else "Reply like: 1. a   2. a+c   3. your own words. Ask back anything that is unclear." end)]
 | join("\n")
+JQ
+
+IFS= read -r -d '' T_ANSWER <<'JQ' || true
+# The owner's answers (the input), recorded in the questions. Runs after T_CHECKS.
+# $l: the ledger (slurped). $after: the turn the open questions were last shown in (asked_turn):
+# the owner's words must be in a prompt of a later turn. $mode: gate or interview.
+# Prints {questions: <the new list>, count: <answers recorded>, numbers: "<n, n>", lines: [<lines to print>]}, or the
+# refusal (one line, "clarify: ...") on stderr with status 1. Nothing is recorded unless every answer passes.
+def nonempty: type == "string" and test("\\S");
+def refuse($m): "clarify: " + $m + "\n" | halt_error(1);
+def shape_err($p):
+  "answer \($p): " as $e
+  | if type != "object" then $e + "must be an object"
+    elif (.q | type) != "number" then $e + "q (the question number) is missing"
+    elif (.said | nonempty | not) then $e + "said (the owner's words) is missing"
+    elif .park == true and (.reading | nonempty) then $e + "give reading or park, not both"
+    elif .park != true and (.reading | nonempty | not) then $e + "reading is missing (or give park: true)"
+    else null end;
+def answered: [.[] | select(.status == "answered")] | length;
+$l[0] as $led
+| .answers as $a
+| [$led.prompts[] | select(.turn > $after) | .text] as $replies
+| (($led.prompts | last | .text) // "") as $latest
+| if ($a | length) == 0 then refuse("no answers given") else . end
+| ([range(0; $a | length) as $i | $a[$i] | shape_err($i + 1)] | map(select(. != null)) | .[0]) as $e
+| if $e != null then refuse($e) else . end
+# In order, so an answer sees the ones before it in the same call.
+| reduce $a[] as $x ({qs: $led.questions, lines: [], err: null};
+    if .err != null then .
+    elif ([$replies[] | said_in($x.said; .)] | any | not) then
+      .err = "those words are not in the owner's message. It starts: \"" + ($latest | .[:200] | gsub("\r\n|\r|\n"; " ")) + "\""
+    elif ([.qs[] | select(.n == $x.q and .status == "open")] | length) == 0 then .err = "question \($x.q) is not open"
+    elif $x.park == true then
+      .qs |= map(if .n == $x.q then .status = "parked" | .said = $x.said | .reading = null else . end)
+      | .lines += ["Parked \($x.q)"]
+    else
+      .qs |= map(if .n == $x.q then .status = "answered" | .said = $x.said | .reading = $x.reading else . end)
+      | .lines += ["Recorded \($x.q): \($x.reading)"]
+    end)
+| if .err != null then refuse(.err) else . end
+# An Interview prints the decisions so far each time an answer brings their number to a multiple of five.
+| if $mode == "interview" and (.qs | answered) != ($led.questions | answered) and (.qs | answered) % 5 == 0 then
+    .lines += ["", "Decisions so far (clarify \($led.cycle))"]
+      + [.qs | sort_by(.n)[] | select(.status == "answered") | "\(.n). \(.reading) (you said \"\(.said)\")"]
+  else . end
+| {questions: .qs, count: ($a | length), numbers: ([$a[].q | tostring] | join(", ")), lines: .lines}
 JQ
 
 # What to do next, for a state: the hint of a refusal for a command that is not valid there.
@@ -187,10 +306,19 @@ scratch() {
   trap 'rm -rf "$SCRATCH"' EXIT
 }
 
+# Reports a jq run on store files that failed with <status>, and returns 2. A jq
+# program that does not compile (status 3) is this script's fault, not the files'.
+j_fail() {   # <status>
+  if [ "$1" -eq 3 ]; then echo "clarify: internal error (a jq program does not compile)" >&2
+  else echo "$MSG_DAMAGED" >&2; fi
+  return 2
+}
+
 # Runs jq on a store file. A missing, empty or unreadable file is reported as damaged.
 j_get() {   # <file> <jq args...>
   local f=$1; shift
-  { [ -s "$f" ] && jq "$@" "$f" 2>/dev/null; } || { echo "$MSG_DAMAGED" >&2; return 2; }
+  [ -s "$f" ] || { j_fail 2; return; }
+  jq "$@" "$f" 2>/dev/null || j_fail $?
 }
 
 # Rewrites a store file atomically: <file>.tmp.<pid>, then mv. With -n first the
@@ -198,8 +326,8 @@ j_get() {   # <file> <jq args...>
 j_put() {   # <file> [-n] <jq args...>
   local f=$1 tmp=$1.tmp.$$ src=$1; shift
   [ "${1:-}" != -n ] || src=
-  if [ -n "$src" ] && [ ! -s "$src" ]; then echo "$MSG_DAMAGED" >&2; return 2; fi
-  jq "$@" ${src:+"$src"} >"$tmp" 2>/dev/null || { rm -f "$tmp"; echo "$MSG_DAMAGED" >&2; return 2; }
+  if [ -n "$src" ] && [ ! -s "$src" ]; then j_fail 2; return; fi
+  jq "$@" ${src:+"$src"} >"$tmp" 2>/dev/null || { j_fail $?; rm -f "$tmp"; return 2; }
   mv -f "$tmp" "$f"
 }
 
@@ -219,12 +347,22 @@ led_put() { led_file && j_put "$LED" "$@"; }
 # older than 10 s was left by a writer that died, and is taken over. A lock with
 # no time in it gets the time it was first seen.
 lock_take() {
-  local i=0 at now
+  local i=0 at now moved=$S/lock.stale.$$ was
   until mkdir "$S/lock" 2>/dev/null; do
     now=$(date +%s); at=
     [ -f "$S/lock/at" ] && read -r at <"$S/lock/at"
     case $at in '' | *[!0123456789]*) at=$now; echo "$now" >"$S/lock/at" 2>/dev/null ;; esac
-    if [ $((now - at)) -gt 10 ]; then rm -rf "$S/lock"; continue; fi
+    if [ $((now - at)) -gt 10 ]; then
+      # Moved away first: of several waiters, one rename succeeds. If the lock it
+      # moved is not the stale one (another waiter took over and locked in
+      # between), that lock goes back.
+      if mv "$S/lock" "$moved" 2>/dev/null; then
+        was=; [ -f "$moved/at" ] && read -r was <"$moved/at"
+        [ "$was" = "$at" ] || [ -e "$S/lock" ] || mv "$moved" "$S/lock" 2>/dev/null
+        rm -rf "$moved"
+      fi
+      continue
+    fi
     i=$((i + 1))
     [ "$i" -le 30 ] || { echo "clarify: the session is busy (its lock is held)" >&2; return 2; }
     sleep 0.1
@@ -330,42 +468,73 @@ m_prompt() {   # <cwd> [classification], the prompt on stdin
   return $rc
 }
 
-# Each row makes its text before it saves anything: when the text cannot be
-# made, the state stays as it was and the hook fails open as a whole.
+# Prints the whole text to inject (r_inject: the failure notice in LEAD first),
+# or nothing when the row injects nothing. Each row makes its text before it saves
+# anything: when the text cannot be made, the state stays as it was and the hook
+# fails open as a whole.
 m_prompt_locked() {   # <cwd> <classification> <prompt file>
-  local cwd=$1 class=$2 pf=$3 from=IDLE kind=other line names text=
+  local cwd=$1 class=$2 pf=$3 from=IDLE kind=other line names text= act block= round=0 P_OPEN=
   CYCLE=0 TURN=0
   if [ -e "$S/state.json" ]; then
-    line=$(st_get '[(.state // ""), (.cycle | tostring), (.turn | tostring)] | join("\u001f")') || return
-    IFS=$'\037' read -r from CYCLE TURN <<<"$line"
-    case $CYCLE$TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+    line=$(st_get '[(.state // ""), (.cycle | tostring), (.turn | tostring), (.round | tostring)] | join("\u001f")') || return
+    IFS=$'\037' read -r from CYCLE TURN round <<<"$line"
+    case $CYCLE$TURN$round in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+    case $from in IDLE | ARMED | ASKED | ANSWERING | WAITING | OPEN) ;; *) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
   fi
   # A prompt that fits several columns takes the first of: re-ask, trigger, release.
-  if m_says trigger "$class"; then kind=trigger
-  elif m_says release "$class"; then kind=release
-  fi
+  # A re-ask needs an open question, which only ASKED and ANSWERING have.
   case $from in
-    IDLE)
-      [ "$kind" = trigger ] || return 0   # a release or any other prompt: nothing
-      CYCLE=$((CYCLE + 1))                # the new cycle's number, which its text names
-      names=$(jq -rn --argjson s "$class" "$J_NAMES"' $s | names') &&
-        text=$(sections 9500 $names) &&
-        m_new_cycle "$cwd" "$class" "$pf" ;;
-    ARMED)
-      case $kind in
-        release) text=$(section released) && m_release "$from" "$class" "$pf" ;;
-        trigger)
-          names=$(st_get --arg kind "$kind" --argjson c "$class" "$J_NAMES ($J_MERGE) | names") &&
-            text=$(sections 9500 $names) &&
-            m_merge "$from" "$kind" "$class" "$pf" ;;
-        *) text=$(section armed) && m_merge "$from" "$kind" "$class" "$pf" ;;
-      esac ;;
-    ASKED | ANSWERING | WAITING | OPEN)
-      # Only the release column so far: any other prompt leaves the state as it is.
-      case $kind in
-        release) text=$(section released) && m_release "$from" "$class" "$pf" ;;
-      esac ;;
-    *) echo "$MSG_DAMAGED" >&2; return 2 ;;
+    ASKED | ANSWERING)
+      P_OPEN=$(led_get '[.questions[] | select(.status == "open") | .n | tostring] | join(", ")') || return
+      if m_says reask "$class" && [ -n "$P_OPEN" ]; then kind=reask; fi ;;
+  esac
+  if [ "$kind" = other ]; then
+    if m_says trigger "$class"; then kind=trigger
+    elif m_says release "$class"; then kind=release
+    fi
+  fi
+  if [ "$kind" = release ] && [ "$from" != IDLE ]; then
+    text=$(section released) || return
+    act=release
+  else
+    case $from in
+      IDLE)
+        [ "$kind" = trigger ] || return 0   # a release or any other prompt: nothing
+        CYCLE=$((CYCLE + 1))                # the new cycle's number, which its text names
+        names=$(jq -rn --argjson s "$class" "$J_NAMES"' $s | names') || return
+        text=$(sections $names) || return
+        act=new ;;
+      ARMED)
+        if [ "$kind" = trigger ]; then
+          names=$(st_get --arg kind "$kind" --argjson c "$class" "$J_NAMES ($J_MERGE) | names") || return
+          text=$(sections $names) || return
+        else
+          text=$(section armed) || return
+        fi
+        act=merge ;;
+      ASKED | ANSWERING)
+        if [ "$kind" = reask ]; then
+          block=$(r_questions "$round" "" true) || return
+          text=$(P_BLOCK=$block section reask) || return
+          r_fits "$text" ||
+            text=$(P_BLOCK="(the block is long: print it with clarify show --session $SID and output it unchanged)" section reask) ||
+            return
+          act=reask
+        else
+          [ "$kind" = trigger ] || kind=reply
+          text=$(P_OPEN=${P_OPEN:-none} section reply) || return
+          act=reply
+        fi ;;
+      *) return 0 ;;   # WAITING and OPEN: only the release column so far
+    esac
+  fi
+  text=$(r_inject "$text") || return
+  case $act in
+    new) m_new_cycle "$cwd" "$class" "$pf" ;;
+    merge) m_merge "$from" "$from" "$kind" "$class" "$pf" ;;
+    reply) m_merge "$from" ANSWERING "$kind" "$class" "$pf" '.answers_this_reply = 0' ;;
+    reask) printf '%s\n' "$block" | set_block questions && m_merge "$from" ASKED reask "$class" "$pf" ;;
+    release) m_release "$from" "$class" "$pf" ;;
   esac || return
   [ -z "$text" ] || printf '%s\n' "$text"
 }
@@ -393,14 +562,14 @@ m_new_cycle() {   # <cwd> <classification> <prompt file>
   prune_old
 }
 
-# The prompt joins the cycle at the next turn (J_MERGE).
-m_merge() {   # <state> <kind> <classification> <prompt file>
+# The prompt joins the cycle at the next turn (J_MERGE), and the state becomes <to>.
+m_merge() {   # <state> <to> <kind> <classification> <prompt file> [extra state filter]
   stamp
   TURN=$((TURN + 1))
-  m_led_prompt "$2" "$3" "$4" || return
-  st_put --arg kind "$2" --argjson c "$3" --argjson t "$TURN" --arg now "$NOW" \
-    ".turn = \$t | .updated = \$now | $J_MERGE" || return
-  trace "prompt:$2" "$1" "$1" ""
+  m_led_prompt "$3" "$4" "$5" || return
+  st_put --arg to "$2" --arg kind "$3" --argjson c "$4" --argjson t "$TURN" --arg now "$NOW" \
+    ".state = \$to | .turn = \$t | .updated = \$now | $J_MERGE${6:+ | $6}" || return
+  trace "prompt:$3" "$1" "$2" ""
 }
 
 # The owner's words release the gate: the cycle ends, the state is IDLE.
@@ -438,16 +607,15 @@ m_ask() {
 }
 
 m_ask_locked() {   # <payload file>
-  local pf=$1 line from round asked mode teach replace=false block
-  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.round | tostring), (.asked_turn | tostring), .mode, (.flags.teach | tostring)] | join("\u001f")') || return
-  IFS=$'\037' read -r from CYCLE TURN round asked mode teach <<<"$line"
-  case $CYCLE$TURN$round in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  local pf=$1 line from round asked answers mode teach block rc
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.round | tostring), (.asked_turn | tostring),
+    (.answers_this_reply | tostring), .mode, (.flags.teach | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN round asked answers mode teach <<<"$line"
+  case $CYCLE$TURN$round$answers in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
   case $from in
-    ARMED) round=$((round + 1)) ;;
-    ASKED)
-      [ "$asked" = "$TURN" ] || { m_refuse ask "$from"; return; }
-      replace=true ;;   # the same turn: the questions first asked in this round are replaced
-    IDLE | ANSWERING | WAITING | OPEN) m_refuse ask "$from"; return ;;   # the last three: Tasks 5 and 6
+    ARMED | ANSWERING) round=$((round + 1)) ;;
+    ASKED) [ "$asked" = "$TURN" ] || { m_refuse ask "$from"; return; } ;;   # the same turn: the round is replaced
+    IDLE | WAITING | OPEN) m_refuse ask "$from"; return ;;   # WAITING and OPEN: Task 6
     *) echo "$MSG_DAMAGED" >&2; return 2 ;;
   esac
   jq -e '.questions | type == "array"' "$pf" >/dev/null 2>&1 ||
@@ -455,18 +623,76 @@ m_ask_locked() {   # <payload file>
   led_file || return
   [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
   # Everything is made before anything is saved: a refusal changes nothing.
-  jq --slurpfile l "$LED" --argjson round "$round" --argjson replace "$replace" --arg mode "$mode" --argjson teach "$teach" \
-    "$T_ASK" "$pf" >"$SCRATCH/questions.json"
-  case $? in 0) ;; 1) return 1 ;; *) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
-  jq --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0]' "$LED" >"$SCRATCH/ledger.json" || return 2
+  jq --slurpfile l "$LED" --arg from "$from" --argjson round "$round" --argjson answers "$answers" \
+    --arg mode "$mode" --argjson teach "$teach" "$T_ASK" "$pf" >"$SCRATCH/questions.json"
+  rc=$?
+  case $rc in 0) ;; 1) return 1 ;; *) j_fail $rc; return ;; esac
+  jq --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0].questions' "$LED" >"$SCRATCH/ledger.json" || return 2
   block=$(r_questions "$round" "$SCRATCH/ledger.json") || return
   stamp
-  led_put --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0]' || return
+  led_put --slurpfile q "$SCRATCH/questions.json" '.questions = $q[0].questions' || return
   printf '%s\n' "$block" | set_block questions || return
-  st_put --argjson r "$round" --arg now "$NOW" \
-    '.state = "ASKED" | .round = $r | .asked_turn = .turn | .more_pending = false | .updated = $now' || return
+  # A round with a new question meets the owner's request for more questions.
+  st_put --slurpfile q "$SCRATCH/questions.json" --argjson r "$round" --arg now "$NOW" \
+    '.state = "ASKED" | .round = $r | .asked_turn = .turn | .updated = $now
+     | if $q[0].new > 0 then .more_pending = false else . end' || return
   trace ask "$from" ASKED "round $round"
   printf '%s\n' "$block"
+}
+
+# The owner's answers, as JSON on stdin: checks them all, records them and prints
+# one line per answer.
+m_answer() {
+  local pf
+  [ -e "$S/state.json" ] || { m_refuse answer IDLE; return; }
+  scratch || return 2
+  pf=$SCRATCH/answer
+  cat >"$pf" || return 2
+  locked m_answer_locked "$pf"
+}
+
+m_answer_locked() {   # <payload file>
+  local pf=$1 line from asked mode rc
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring), (.asked_turn | tostring), .mode] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN asked mode <<<"$line"
+  [ "$from" = ANSWERING ] || { m_refuse answer "$from"; return; }
+  case $CYCLE$TURN$asked in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  jq -e '.answers | type == "array"' "$pf" >/dev/null 2>&1 ||
+    { echo 'clarify: the input is not valid JSON with an "answers" array' >&2; return 1; }
+  led_file || return
+  [ -s "$LED" ] || { echo "$MSG_DAMAGED" >&2; return 2; }
+  jq --slurpfile l "$LED" --argjson after "$asked" --arg mode "$mode" "$T_CHECKS$T_ANSWER" "$pf" >"$SCRATCH/answered.json"
+  rc=$?
+  case $rc in 0) ;; 1) return 1 ;; *) j_fail $rc; return ;; esac
+  stamp
+  led_put --slurpfile a "$SCRATCH/answered.json" '.questions = $a[0].questions' || return
+  st_put --slurpfile a "$SCRATCH/answered.json" --arg now "$NOW" \
+    '.answers_this_reply += $a[0].count | .updated = $now' || return
+  trace answer ANSWERING ANSWERING "$(jq -r '.numbers' "$SCRATCH/answered.json")"
+  jq -r '.lines[]' "$SCRATCH/answered.json"
+}
+
+# Nothing to ask: records the reason. ARMED stays ARMED (playback comes next),
+# ANSWERING stays ANSWERING.
+m_none() {   # <reason>
+  local r=$1
+  r=${r#"${r%%[![:space:]]*}"}; r=${r%"${r##*[![:space:]]}"}   # trimmed
+  [ -n "$r" ] || { echo "clarify: a reason is needed" >&2; return 1; }
+  [ -e "$S/state.json" ] || { m_refuse none IDLE; return; }
+  locked m_none_locked "$r"
+}
+
+m_none_locked() {   # <reason>
+  local line from
+  line=$(st_get '[.state, (.cycle | tostring), (.turn | tostring)] | join("\u001f")') || return
+  IFS=$'\037' read -r from CYCLE TURN <<<"$line"
+  case $from in ARMED | ANSWERING) ;; *) m_refuse none "$from"; return ;; esac
+  case $CYCLE$TURN in '' | *[!0123456789]*) echo "$MSG_DAMAGED" >&2; return 2 ;; esac
+  stamp
+  led_put --arg r "$1" --argjson t "$TURN" '.none += [{turn: $t, reason: $r}]' || return
+  st_put --arg now "$NOW" '.none = true | .more_pending = false | .updated = $now' || return
+  trace none "$from" "$from" "$1"
+  printf 'No questions: %s\n' "$1"
 }
 
 # ==== render
@@ -483,16 +709,27 @@ r_status() {
     "unlocked: \(.unlocked | names)"'
 }
 
-# The question block of a round, from the current ledger or from the ledger file given.
-r_questions() {   # <round> [ledger file]
+# The question block of a round, from the current ledger or from the ledger file
+# given (empty: the current one); with "true" as the third word, only its open questions.
+r_questions() {   # <round> [ledger file] [true]
   local f=${2:-} mode
   [ -n "$f" ] || { led_file || return; f=$LED; }
   mode=$(st_get .mode) || return
-  j_get "$f" -r --argjson round "$1" --arg mode "$mode" "$T_QBLOCK"
+  j_get "$f" -r --argjson round "$1" --arg mode "$mode" --argjson open "${3:-false}" "$T_QBLOCK"
 }
 
 # The failure notice for the owner, from fail_unseen.
 r_notice() { printf "$MSG_NOTICE" "$FAIL_NEW" "$FAIL_LAST" "$SELF"; }
+
+# The whole text injected for an owner's prompt: LEAD (the failure notice, when one
+# is due) and <text>, joined by a blank line and cut to INJECT_CAP characters as one.
+r_inject() {   # <text>
+  jq -nr --arg lead "${LEAD:-}" --arg text "$1" --argjson n "$INJECT_CAP" "$J_INJECT"' inject | cap($n)'
+}
+# Whether LEAD and <text> fit in INJECT_CAP characters uncut.
+r_fits() {   # <text>
+  jq -en --arg lead "${LEAD:-}" --arg text "$1" --argjson n "$INJECT_CAP" "$J_INJECT"' inject | length <= $n' >/dev/null
+}
 
 # ==== adapter: claude code
 
@@ -528,15 +765,13 @@ a_context() {   # <text> [notice]
 # The one answer that needs no jq.
 a_nojq() { echo '{"systemMessage":"clarify: jq was not found, so the clarify gate is off. Install jq 1.6 or later."}'; }
 
-# Two blocks of text, joined by a blank line when both are there.
-a_join() { if [ -n "$1" ] && [ -n "$2" ]; then printf '%s\n\n%s' "$1" "$2"; else printf '%s' "$1$2"; fi; }
-
+# The machine's text already holds LEAD (r_inject); with no text of its own, LEAD goes alone.
 h_prompt() {
   local text
   a_read || return
   use_session "$H_SID" || return
   text=$(m_prompt "$H_CWD" "$H_CLASS" <"$H_DIR/prompt") || return
-  a_context "$(a_join "$N_CTX" "$text")" "$N_MSG"
+  a_context "${text:-$LEAD}" "$N_MSG"
 }
 h_tool() { :; }   # no gate decision yet: every tool call passes
 h_stop() { :; }   # no turn-end check yet: every turn may end
@@ -545,11 +780,12 @@ h_stop() { :; }   # no turn-end check yet: every turn may end
 # status 0 prints that output; status 10 is a Stop refusal (the text goes to
 # stderr, exit 2); any other status logs one line to fail.log and prints nothing
 # of its own. A prompt hook first writes the heartbeat and works out the failure
-# notice, which goes out even when its handler then fails.
+# notice, which goes out even when its handler then fails: N_MSG for the owner,
+# LEAD (the notice section) put first in the agent's context.
 hook_run() {   # <prompt|tool|stop>
   local out rc err SID
   case ${1:-} in prompt | tool | stop) ;; *) return 0 ;; esac
-  H_HOOK=$1 N_MSG= N_CTX= FAIL_NEW=0
+  H_HOOK=$1 N_MSG= LEAD= FAIL_NEW=0
   exec 3>&2 2>/dev/null
   if [ "$1" = prompt ]; then
     stamp
@@ -563,12 +799,12 @@ hook_run() {   # <prompt|tool|stop>
   fi
   if [ "$FAIL_NEW" -gt 0 ]; then
     N_MSG=$(r_notice)
-    N_CTX=$(P_COUNT=$FAIL_NEW P_LAST=$FAIL_LAST section notice)
+    LEAD=$(P_COUNT=$FAIL_NEW P_LAST=$FAIL_LAST section notice)
     fail_mark_seen
   fi
   if ! scratch; then
     fail_log "hook $1" "no temp directory"
-    a_context "$N_CTX" "$N_MSG"
+    a_context "$LEAD" "$N_MSG"
     return 0
   fi
   H_DIR=$SCRATCH
@@ -580,7 +816,7 @@ hook_run() {   # <prompt|tool|stop>
       err=; [ -s "$H_DIR/err" ] && read -r err <"$H_DIR/err"
       [ -s "$H_DIR/read" ] && IFS=$'\037' read -r SID _ <"$H_DIR/read"   # the session, as given, for the log line
       fail_log "hook $1" "${err:-status $rc}"
-      a_context "$N_CTX" "$N_MSG" ;;
+      a_context "$LEAD" "$N_MSG" ;;
   esac
   return 0
 }
@@ -591,20 +827,19 @@ hook_run() {   # <prompt|tool|stop>
 
 usage() {
   echo "usage: clarify <command> [--session <id>]" >&2
-  echo "commands: ask, show, status, protocol [--section <name>], classify, hook <prompt|tool|stop>" >&2
+  echo "commands: ask, answer, none [--reason <text>], show, status, protocol [--section <name>], classify, hook <prompt|tool|stop>" >&2
 }
 
-# The named sections of protocol.md, filled in and joined by blank lines, cut to
-# <cap> characters (0: no cut). {{CMD}}, {{SID}} and {{CYCLE}} come from SELF, SID
-# and CYCLE; the other placeholders from P_OPEN, P_STEPS, P_BLOCK, P_COUNT, P_LAST.
-sections() {   # <cap> <name>...
-  local cap=$1; shift
-  jq -nr --rawfile proto "$PROTOCOL" --arg names "$*" --argjson cap "$cap" \
+# The named sections of protocol.md, filled in and joined by blank lines.
+# {{CMD}}, {{SID}} and {{CYCLE}} come from SELF, SID and CYCLE; the other
+# placeholders from P_OPEN, P_STEPS, P_BLOCK, P_COUNT, P_LAST.
+sections() {   # <name>...
+  jq -nr --rawfile proto "$PROTOCOL" --arg names "$*" \
     --arg CMD "bash \"$SELF\"" --arg SID "${SID:-}" --arg CYCLE "${CYCLE:-}" \
     --arg OPEN "${P_OPEN:-}" --arg STEPS "${P_STEPS:-}" --arg BLOCK "${P_BLOCK:-}" \
     --arg COUNT "${P_COUNT:-}" --arg LAST "${P_LAST:-}" "$T_SECTIONS" || return 2
 }
-section() { sections 0 "$1"; }   # <name>
+section() { sections "$1"; }   # <name>
 
 # The session of a command: --session, else CLAUDE_CODE_SESSION_ID.
 cmd_session() {   # <id from --session, or empty>
@@ -626,7 +861,7 @@ cmd_protocol() {   # [section name]
   if [ -e "$S/state.json" ]; then
     CYCLE=$(st_get .cycle) && names=$(m_protocol_names) || return
   fi
-  if [ -n "${1:-}" ]; then section "$1"; else sections 0 $names; fi
+  if [ -n "${1:-}" ]; then section "$1"; else sections $names; fi
 }
 
 # The stored block of the current cycle.
@@ -639,13 +874,13 @@ cmd_show() {
 }
 
 main() {
-  local cmd=${1:-} sid= sect=
+  local cmd=${1:-} sid= sect= reason= has_reason=
   if [ -z "$cmd" ]; then usage; return 2; fi
   shift
   case $cmd in
     hook) hook_run "${1:-}"; return ;;
     classify) classify_prompt; return ;;
-    ask | show | status | protocol) ;;
+    ask | answer | none | show | status | protocol) ;;
     *)
       echo "clarify: unknown command '$cmd'" >&2
       usage
@@ -655,12 +890,17 @@ main() {
     case $1 in
       --session) [ $# -ge 2 ] || { usage; return 2; }; sid=$2; shift 2 ;;
       --section) [ $# -ge 2 ] && [ "$cmd" = protocol ] || { usage; return 2; }; sect=$2; shift 2 ;;
+      --reason) [ $# -ge 2 ] && [ "$cmd" = none ] || { usage; return 2; }; reason=$2; has_reason=1; shift 2 ;;
       *) echo "clarify: unknown argument '$1'" >&2; usage; return 2 ;;
     esac
   done
   cmd_session "$sid" || return 2
   case $cmd in
     ask) m_ask ;;
+    answer) m_answer ;;
+    none)
+      [ -n "$has_reason" ] || reason=$(cat)   # with --reason, stdin is never read
+      m_none "$reason" ;;
     show) cmd_show ;;
     status) cmd_status ;;
     protocol) cmd_protocol "$sect" ;;
