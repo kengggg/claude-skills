@@ -5,6 +5,7 @@
 #   terms/<address>.json  what `hc get <t> --json` prints for that terminal. Its
 #                         `pid` is the terminal's own process, as in the real hc;
 #                         one started by `run` gets $FAKE_HC_PID, when that is set.
+#                         Its `title` is what the program in it set, when a test gives one.
 #                         `hc ls` lists the live ones.
 #   doc.json              {"version": N, "value": {...}}, the app layout document
 #   sent.log              one line per send: target <TAB> tagged|typed <TAB> text

@@ -101,61 +101,100 @@ ancestors() { # [process]
   done
 }
 
-tpid() { hc get "$1" --json 2>/dev/null | jq -r '.pid // empty' 2>/dev/null; }   # the process hc runs in that terminal
+tpid() { hc get "$1" --json 2>/dev/null | jq -r '.pid // empty' 2>/dev/null; }       # the process hc runs in that terminal
+ttitle() { hc get "$1" --json 2>/dev/null | jq -r '.title // empty' 2>/dev/null; }   # the title its program gave it
 
 # HC_TERMINAL_ID says which terminal this is only for a command that the
-# terminal's own process started. Claude Code runs a conversation it has moved
-# to the background from its daemon, and the daemon's environment names the
-# terminal it was first started in: another tab, perhaps another project's.
-# So the terminal has to be above this command. When it is not, Claude Code's
-# session records (sessions/<process>.json) may name the tab: the record of a
-# background conversation has a jobId, and the Claude Code that parked it
-# carries the same id as parkedJobId. Returns 1, with ME as it was, when
-# neither settles which terminal this is.
-ENV_ME=""   # what HC_TERMINAL_ID said, when ME came from the records instead
+# terminal's own process started, so the terminal has to be above this
+# command. Even that says nothing for a conversation that Claude Code has
+# moved to the background. Its commands come from Claude Code's daemon, whose
+# environment names the terminal the daemon was started in: another tab,
+# perhaps another project's, and one that can be above the command as well.
+# Such a conversation is placed through Claude Code's session records
+# (sessions/<process>.json). Its own record has a jobId and its name. Each
+# Claude Code that runs in a terminal has a record too, and sets the
+# terminal's title to the name of the conversation it shows: the one terminal
+# with that title is where the conversation is now. When no terminal has it,
+# the Claude Code that parked the conversation, whose record carries the
+# jobId as parkedJobId, is where it was last. That id alone is not enough: it
+# stays in the record after its Claude Code has gone on to show another
+# conversation. Returns 1, with ME as it was, when nothing settles which
+# terminal this is.
+ENV_ME=""     # what HC_TERMINAL_ID said, when ME was found another way
+FOUND_BY=""   # and which way: title or record
+UNSURE=""     # why nothing settled it, when nothing did
 settle_me() {
-  local pid mine dir p job="" rec cpid terms t found=""
+  local pid mine dir p job="" name="" rec cpid was terms t shown="" parked=""
   [ -n "$ME" ] || return 0
   mine=" $(ancestors | tr '\n' ' ')"
   if hc get "$ME" --json >/dev/null 2>&1; then
     pid=$(tpid "$ME")
     [ -n "$pid" ] || return 0           # hc names no process to compare with: taken at its word
-    case $mine in *" $pid "*) return 0 ;; esac
   else                                  # a terminal hc no longer has: the daemon outlived its tab
     hc ls --json >/dev/null 2>&1 || return 0    # or the core does not answer, and nothing can be checked
+    pid=none
   fi
   dir=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/sessions
   for p in $mine; do                    # the nearest process with a record is this conversation
     [ -r "$dir/$p.json" ] || continue
     job=$(jq -r '.jobId // empty' "$dir/$p.json" 2>/dev/null)
+    name=$(jq -r '.name // empty' "$dir/$p.json" 2>/dev/null)
     break
   done
-  [ -n "$job" ] || return 1
+  if [ -z "$job" ]; then                # not in the background: placed by the terminal above it
+    case $mine in *" $pid "*) return 0 ;; esac
+    UNSURE="HC_TERMINAL_ID names terminal $ME, but this command was not started from that terminal"
+    return 1
+  fi
+  UNSURE="Claude Code runs this conversation in the background, where HC_TERMINAL_ID ($ME) does not say which tab it is in, and neither a terminal title nor Claude Code's session records name one tab"
   # "process terminal" for every terminal, then the nearest terminal above
-  # each Claude Code that parked this job.
+  # each Claude Code that runs in one: does it show this conversation, and did
+  # it park it?
   terms=$(for t in $(hc ls --json 2>/dev/null | jq -r '.terminals[]?.address // empty' 2>/dev/null); do
     p=$(tpid "$t"); [ -z "$p" ] || echo "$p $t"; done)
   for rec in "$dir"/*.json; do
     [ -e "$rec" ] || continue
-    cpid=$(jq -r --arg j "$job" 'select(.parkedJobId == $j) | .pid // empty' "$rec" 2>/dev/null)
+    cpid=$(jq -r --arg j "$job" 'select(.kind != "bg") | "\(.pid // "") \(.parkedJobId == $j)"' "$rec" 2>/dev/null)
+    was=${cpid#* }; cpid=${cpid%% *}
     case $cpid in '' | *[!0-9]*) continue ;; esac
+    t=""
     for p in $(ancestors "$cpid"); do
       t=$(printf '%s\n' "$terms" | awk -v p="$p" '$1 == p { print $2 }')
-      [ -z "$t" ] || { found="$found $t"; break; }
+      [ -z "$t" ] || break
     done
+    [ -n "$t" ] || continue
+    [ "$was" != true ] || parked="$parked $t"
+    [ -z "$name" ] || [ "$(ttitle "$t")" != "$name" ] || shown="$shown $t"
   done
-  set -- $found
-  [ $# -eq 1 ] || return 1              # none, or more than one: not settled
+  set -- $(printf '%s\n' $shown | sort -u)
+  if [ $# -eq 1 ]; then FOUND_BY=title
+  elif [ $# -gt 1 ]; then return 1        # shown in more than one terminal: not settled
+  else
+    set -- $(printf '%s\n' $parked | sort -u)
+    [ $# -eq 1 ] || return 1              # none parked it, or more than one: not settled
+    FOUND_BY=record
+  fi
   ENV_ME=$ME; ME=$1
 }
 
 # For a command that acts on this terminal's tab or space, or must not act on
-# this terminal: it does nothing on a terminal that is not surely its own.
-need_me() {
-  settle_me || die "HC_TERMINAL_ID names terminal $ME, but this command was not started from that terminal, and Claude Code's records do not say which tab this conversation is in. Claude Code does this to a conversation it runs in the background. Nothing was done. Tell the user, and that relay works from a conversation started in the tab itself"
+# this terminal: it does nothing on a terminal that is not surely its own. A
+# person can still run the command from a shell in the tab, where the terminal
+# is above it. `inside` is for a command that only works inside Claude Code.
+CMDLINE=""   # the command and its options as they were given, for that message
+need_me() { # [inside]
+  local how=""
+  settle_me && return 0
+  [ "${1:-}" = inside ] || how=", and give them this to run in a plain shell pane opened in this conversation's tab, where relay can tell its terminal: cd $(printf '%q' "$PWD") && bash $(printf '%q' "$SKILL_DIR/scripts/relay")$CMDLINE. When it has run, go on with the step after this command"
+  die "$UNSURE. Nothing was done. Tell the user$how"
 }
 
-found_note() { [ -z "$ENV_ME" ] || say "note: Claude Code runs this conversation in the background. relay found its tab through Claude Code's session records: ${MYTAB:+\"$MYTAB\" }($ME)"; }
+found_note() {
+  local by="through Claude Code's session records, as the tab that moved it there"
+  [ -n "$ENV_ME" ] || return 0
+  [ "$FOUND_BY" != title ] || by="by its terminal title, which carries the conversation's name"
+  say "note: Claude Code runs this conversation in the background. relay found its tab $by: ${MYTAB:+\"$MYTAB\" }($ME)"
+}
 
 # ---- the app's tabs -------------------------------------------------------
 
@@ -557,7 +596,7 @@ cmd_claim() {
   repo; load_cfg
   [ -s "$D/GOAL.md" ] || die "no .relay/GOAL.md here. The design tab runs /relay handoff first"
   [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || die "claim must run inside a Claude Code session"
-  need_me
+  need_me inside
   echo "$CLAUDE_CODE_SESSION_ID" >"$D/session"
   [ -z "$ME" ] || echo "$ME" >"$D/implementer"
   rm -f "$D/paused" "$D/needs-human" "$D/stopped"
@@ -907,9 +946,10 @@ cmd_doctor() {
   if [ -z "$ME" ]; then
     warn "not inside an hc terminal (HC_TERMINAL_ID is unset): run /relay from a tab that hc runs"
   elif ! settle_me; then
-    bad "HC_TERMINAL_ID names terminal $ME, but this command was not started from that terminal, and Claude Code's records do not say which tab this conversation is in: relay would do nothing here. Claude Code does this to a conversation it runs in the background. Run /relay from a conversation started in the tab itself"
+    bad "$UNSURE: relay start would do nothing from here. relay start and relay close still work when the user runs them from a plain shell pane opened in this conversation's tab"
   else
-    [ -z "$ENV_ME" ] || ok "Claude Code runs this conversation in the background: its session records put it in terminal $ME (HC_TERMINAL_ID says $ENV_ME)"
+    if [ "$FOUND_BY" = title ]; then ok "Claude Code runs this conversation in the background: the terminal title puts it in terminal $ME (HC_TERMINAL_ID says $ENV_ME)"
+    elif [ -n "$ENV_ME" ]; then ok "Claude Code runs this conversation in the background: its session records put it in terminal $ME (HC_TERMINAL_ID says $ENV_ME)"; fi
     s=$(tstatus "$ME")
     case $s in
       gone) bad "hc does not know this terminal ($ME)" ;;
@@ -941,6 +981,7 @@ cmd_doctor() {
   say "ready"
 }
 
+[ $# -eq 0 ] || CMDLINE=$(printf ' %q' "$@")
 case ${1:-} in
   start) shift; cmd_start "$@" ;;
   tab) shift; cmd_tab "$@" ;;

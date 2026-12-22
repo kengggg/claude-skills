@@ -1040,7 +1040,7 @@ test_start_puts_the_agents_of_a_background_conversation_in_its_own_space() {
 test_start_refuses_a_terminal_id_it_cannot_confirm() {
   new_repo; spec; two_spaces; elsewhere t1 unrecorded
   was=$(state); out=$(relay start --no-kick 2>&1); eq $? 2 exit; back
-  has "$out" "names terminal t5"; has "$out" "Nothing was done"
+  has "$out" "names terminal t5"; has "$out" "Nothing was done"; hasnt "$out" "in the background"
   eq "$(state)" "$was" ".relay/ after the refusal"; isnt test -e "$FAKE_HC/run.log"; eq "$(sent)" 0 "messages sent"
   eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
 }
@@ -1073,6 +1073,124 @@ test_start_takes_a_terminal_at_its_word_when_hc_names_no_process() {
   new_repo; spec; tabs "#7 Foo - Design=t1"
   jq -c 'del(.pid)' "$FAKE_HC/terms/t1.json" >"$FAKE_HC/pid.new" && mv "$FAKE_HC/pid.new" "$FAKE_HC/terms/t1.json"
   out=$(FAKE_HC_PID= relay start --no-kick 2>&1); eq $? 0 exit; has "$(tab_names)" "#7 Foo - Implement"
+}
+
+# The Claude Code in the tab was started again and the conversation opened in
+# it once more. Its record now names another job, one that is gone, so the
+# records no longer tie the tab to the conversation. What does is the title of
+# the tab's terminal: Claude Code sets it to the name of the conversation it
+# shows, and the record of the conversation's host carries the same name.
+rec()    { local f=$CLAUDE_CONFIG_DIR/sessions/$1.json; shift; jq -c "$@" "$f" >"$f.new" && mv "$f.new" "$f"; }   # <process> <jq program>: change its record
+titled() { jq -c --arg t "$2" '.title = $t' "$FAKE_HC/terms/$1.json" >"$FAKE_HC/title.new" && mv "$FAKE_HC/title.new" "$FAKE_HC/terms/$1.json"; }   # <terminal> <title>
+reopened() { # <the terminal that shows this conversation>
+  elsewhere "$1"
+  rec $$ '.name = "Plan the thing"'; titled "$1" "Plan the thing"
+  rec "$(cat "$TMP/client$N")" '.parkedJobId = "0ld"'
+}
+another() { # <terminal> [job it parked]: one more Claude Code, in that terminal, with its record
+  local c=$TMP/client$N-$1 w i=0
+  rm -f "$c"
+  sh -c 'sleep 60 & echo $! >"$0"; wait' "$c" & w=$!
+  while [ ! -s "$c" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  PIDS="$PIDS $w $(cat "$c")"
+  setpid "$1" "$w"
+  jq -n --argjson p "$(cat "$c")" --arg j "${2:-}" '{pid: $p, kind: "interactive"} + (if $j == "" then {} else {parkedJobId: $j} end)' >"$CLAUDE_CONFIG_DIR/sessions/$(cat "$c").json"
+}
+
+test_start_finds_a_conversation_opened_again_in_its_tab_by_the_terminal_title() {
+  new_repo; spec; two_spaces; reopened t1
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  has "$out" "started now: implementer reviewer"; has "$out" '"#7 Foo - Design" (t1)'; has "$out" "terminal title"
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+  eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
+}
+
+# A tab that parked the conversation and now shows another is not where it is.
+test_start_takes_the_tab_that_shows_the_conversation_over_the_one_that_parked_it() {
+  new_repo; spec; two_spaces; reopened t1
+  another t8 j0b; titled t8 "Something else"
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  has "$out" '"#7 Foo - Design" (t1)'
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+  eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
+}
+
+test_start_refuses_when_two_tabs_show_the_conversation() {
+  new_repo; spec; two_spaces; reopened t1
+  another t8; titled t8 "Plan the thing"
+  was=$(state); out=$(relay start --no-kick 2>&1); eq $? 2 exit; back
+  has "$out" "Nothing was done"; eq "$(state)" "$was" ".relay/ after the refusal"; isnt test -e "$FAKE_HC/run.log"
+  has "$out" "runs this conversation in the background"; has "$out" "(t5) does not say which tab"; hasnt "$out" "was not started from that terminal"
+}
+
+# A title counts only on a terminal that a Claude Code runs in. In t8 here
+# there is none: what runs below it is this conversation's own host.
+test_start_passes_over_a_terminal_that_has_the_title_but_no_claude_code() {
+  new_repo; spec; two_spaces; reopened t1
+  titled t8 "Plan the thing"
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+}
+
+# Claude Code's daemon is a child of the Claude Code that started it, so a
+# background conversation can run below another tab's terminal: here t5's. The
+# terminal that the environment names is then above the command, and it is
+# still not the conversation's.
+test_start_does_not_take_the_terminal_above_a_background_conversation_for_its_own() {
+  new_repo; spec; two_spaces; reopened t1; setpid t5 $$
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  has "$out" '"#7 Foo - Design" (t1)'
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+  eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
+}
+
+test_start_refuses_a_background_conversation_it_cannot_place_though_a_terminal_is_above_it() {
+  new_repo; spec; two_spaces; elsewhere t1; setpid t5 $$
+  rec "$(cat "$TMP/client$N")" 'del(.parkedJobId)'
+  was=$(state); out=$(relay start --no-kick 2>&1); eq $? 2 exit; back
+  has "$out" "Nothing was done"; eq "$(state)" "$was" ".relay/ after the refusal"; isnt test -e "$FAKE_HC/run.log"
+  eq "$(space_tabs Other)" "Other Work, PR Reviews" "tabs of the other project's space"
+}
+
+test_start_counts_a_terminal_once_when_two_claude_codes_run_in_it() {
+  new_repo; spec; two_spaces; reopened t1
+  p=$(jq -r .pid "$FAKE_HC/terms/t1.json"); jq -n --argjson p "$p" '{pid: $p, kind: "interactive"}' >"$CLAUDE_CONFIG_DIR/sessions/$p.json"
+  out=$(relay start --no-kick 2>&1); eq $? 0 exit; back
+  eq "$(space_tabs Mine)" "#7 Foo - Design, #7 Foo - Implement, #7 Foo - Review" "tabs of this project's space"
+}
+
+test_start_does_not_match_a_conversation_without_a_name_to_a_terminal_without_a_title() {
+  new_repo; spec; two_spaces; elsewhere t1
+  rec "$(cat "$TMP/client$N")" '.parkedJobId = "0ld"'
+  out=$(relay start --no-kick 2>&1); eq $? 2 exit; back
+  has "$out" "Nothing was done"; isnt test -e "$FAKE_HC/run.log"
+}
+
+test_a_refusal_gives_the_command_the_person_can_run_from_a_shell_pane() {
+  new_repo; spec; two_spaces; elsewhere t1 unrecorded
+  out=$(relay start --no-kick 2>&1); eq $? 2 exit
+  has "$out" "shell pane"; has "$out" "relay start --no-kick"; has "$out" "cd $PWD && bash "
+  loop; out=$(CLAUDE_CODE_SESSION_ID=SID-9 relay claim 2>&1); eq $? 2 "exit of claim"; back
+  hasnt "$out" "shell pane"                                 # claim only works inside Claude Code
+}
+
+test_claim_records_the_tab_of_a_conversation_opened_again_in_it() {
+  new_repo; loop; term t2 done; reopened t2
+  out=$(CLAUDE_CODE_SESSION_ID=SID-9 relay claim 2>&1); eq $? 0 exit; back
+  eq "$(cat .relay/implementer)" t2 implementer; is grep -q "claim: session SID-9 in t2" .relay/log
+}
+
+test_close_works_from_a_conversation_opened_again_in_its_tab() {
+  started_loop PASS; reopened t1
+  out=$(relay close 2>&1); eq $? 0 exit; back
+  eq "$(killed)" "t102 t103" "agents ended"; eq "$(tab_names)" "#7 Foo - Design, Notes" tabs
+}
+
+test_doctor_says_when_it_found_the_tab_by_the_terminal_title() {
+  new_repo; two_spaces; export RELAY_SHELL=/bin/sh RELAY_IMPL_CMD='ls' RELAY_REVIEW_CMD='cat'
+  reopened t1
+  out=$(CLAUDE_CODE_SESSION_ID=S relay doctor 2>&1); eq $? 0 exit; back
+  has "$out" "in the background"; has "$out" "terminal title"; has "$out" 'herdr app tab: "#7 Foo - Design"'; has "$out" "relay: ready"
 }
 
 test_claim_records_the_tab_a_background_conversation_belongs_to() {

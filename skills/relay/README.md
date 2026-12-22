@@ -126,12 +126,17 @@ starts the agents without tabs and prints their names for `hc attach`.
 
 Relay learns which terminal it runs in from `HC_TERMINAL_ID`, and checks
 it: that terminal's process must be the one the command descends from. A
-conversation that Claude Code runs in the background fails the check. Its
-commands come from Claude Code's daemon, whose environment names the tab the
-daemon was first started in, which can be another project's. Relay then
-finds the tab that parked the conversation in Claude Code's session records
-and works from that one. When the records do not name exactly one tab, relay
-does nothing and says so.
+conversation that Claude Code runs in the background cannot be checked this
+way. Its commands come from Claude Code's daemon, whose environment names
+the tab the daemon was started in, which can be another project's. Relay
+places such a conversation by what the tabs show. Claude Code sets a
+terminal's title to the name of the conversation it shows, so relay takes
+the one terminal that runs Claude Code and carries this conversation's name.
+When no terminal carries it, relay takes the tab whose Claude Code moved the
+conversation to the background, as Claude Code's session records name it.
+When neither names exactly one tab, relay does nothing and says so. It then
+prints the command to run from a shell pane in the conversation's tab, where
+the check passes.
 
 A tab that is reused keeps its conversation. Relay never clears a session.
 
@@ -319,7 +324,8 @@ supported: the review request is never sent.
 | `round cap reached` | Still FAIL after the last round | Read the final report and decide |
 | `could not be placed in a tab` | The terminal runs, but the app layout could not be changed | `hc attach <terminal>` |
 | `could not start the implementer` or `the reviewer` | hc refused to start the terminal. Its own reason follows the command. | Fix what hc names, then hand off again |
-| `HC_TERMINAL_ID names terminal …, but this command was not started from that terminal` | Claude Code runs this conversation in the background, and its records do not say which tab it belongs to. Nothing was done. | Run `/relay` from a conversation started in the tab itself |
+| `Claude Code runs this conversation in the background, where HC_TERMINAL_ID (…) does not say which tab it is in` | No terminal carries the conversation's name in its title, or more than one does, and Claude Code's records do not name one tab either. Nothing was done. | Open a shell pane in the conversation's tab and run the command relay printed. The conversation can go on from there: `relay wait` needs no tab. |
+| `HC_TERMINAL_ID names terminal …, but this command was not started from that terminal` | Something between the tab's shell and the command detached it, such as tmux, or the variable came from another terminal. Nothing was done. | The same: run the command relay printed from a shell pane in the tab |
 
 ## Limits
 
@@ -327,12 +333,18 @@ supported: the review request is never sent.
 - Finding and creating tabs depends on the layout document of the herdr app
   as it is in hc 0.1.22 and 0.1.23. It is not a documented interface. If it
   changes, name the terminals in the handoff and open them with `hc attach`.
-- Finding the tab of a background conversation reads Claude Code's session
-  records (`~/.claude/sessions`) as they are in Claude Code 2.1.347. They are
-  not a documented interface. If they change, relay refuses to act from a
-  background conversation. It never guesses a tab.
+- Finding the tab of a background conversation reads the terminal titles hc
+  reports and Claude Code's session records (`~/.claude/sessions`), as they
+  are in Claude Code 2.1.346 to 2.1.354. Neither is a documented interface.
+  If they change, relay does nothing from a background conversation and says
+  so.
+- A terminal's title carries the conversation's name once Claude Code has
+  named the conversation, which it does after the first request, or after
+  `/rename`. A background conversation whose name no terminal carries is
+  found only in the tab that moved it to the background, and only while the
+  Claude Code that did so still runs there.
 - Claude Code must descend from the tab's own shell. A program in between
-  that detaches it, such as tmux, fails the same check.
+  that detaches it, such as tmux, fails the check.
 - The implementer must be Claude Code. The loop relies on its skills, hooks
   and background commands.
 - Relay does not push, merge or post to an issue. Put that in the spec if
