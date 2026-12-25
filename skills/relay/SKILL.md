@@ -50,16 +50,22 @@ result, and types no relay command.
    your turn. Its output arrives as a new turn. On `VERDICT: FAIL`, do what it
    says and run it again. Ask the user first about a `USER DECISION`.
 3. When the spec has passed, show it to the user: the goal, the criteria, what
-   you assumed, what the review changed, and any open question with your
-   recommendation. Ask for their approval, and end your turn. Build nothing
-   before they approve. If they change the spec, go back to step 2.
+   you assumed, what the review changed, the MINOR findings you left open, and
+   any open question with your recommendation. Ask for their approval, and end
+   your turn. Build nothing before they approve. If they change the spec, go
+   back to step 2.
+
+   Any edit to a passed spec needs `relay spec` again. So leave a MINOR
+   finding out of the spec, unless acting on it changes what gets built or how
+   it is checked. Then edit the spec and go back to step 2 before you ask.
 4. Run `relay start --exec`, then `relay claim`, and follow **build** from its
    step 2.
 5. After `VERDICT: PASS`, do what the project's instructions put after the
    review, such as cloud tests and a pull request. When that leads to any
    change in the code, the pass no longer covers it: run `relay start --exec`,
    `relay claim` and `relay review` again before you go on. Fix what a test
-   found without asking, unless the spec itself has to change.
+   found without asking, unless the spec itself has to change. List the MINOR
+   findings you left open in the pull request.
 
 Never take a review over yourself, and do not give it to a subagent, unless
 the user asks for that in this task. When the reviewer cannot run, say so and
@@ -158,6 +164,12 @@ session's own way to post a message or a checklist when it has one.
    your final report to `.relay/report.md` and give it to the user: what was
    built, how many rounds, findings left open, and what is theirs to do. The
    design tab reads that file. Push, merge or post only if the spec says to.
+
+   After a pass, do not change the code for a MINOR finding: the pass would no
+   longer cover it. List it as left open, with what you recommend. When the
+   user asks for the fix, the change needs a new review. After a FAIL, you may
+   fix MINOR findings within the spec along with the BLOCKERs, because the
+   next round reviews them anyway.
 
 Other outcomes:
 
