@@ -1063,7 +1063,8 @@ cmd_status() {
   local n v t
   repo; [ -d "$D" ] || die "no loop here (no .relay/ in $R)"
   load_cfg
-  if [ -s "$D/spec/log" ]; then
+  # A spec review left by an earlier task says nothing about a herdr loop.
+  if [ -s "$D/spec/log" ] && { [ ! -s "$D/base" ] || is_exec || [ "$D/spec/log" -nt "$D/base" ]; }; then
     ( SUB=/spec; repo; load_cfg; n=$(latest_round); v=""
       [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
       [ "$v" != PASS ] || [ "$(cat "$D/goal-$n" 2>/dev/null)" = "$(goal_sum)" ] || v="PASS, but the spec has changed since"
