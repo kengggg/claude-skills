@@ -22,6 +22,13 @@ and starts the loop. The implement tab builds to the spec and asks the review
 tab for a verdict, round after round, until the review passes or the round cap
 is hit. All state is in `.relay/` at the repository root.
 
+It runs in one of two modes. In **herdr mode**, the default, the agents sit in
+herdr tabs. In **exec mode** there are no tabs and herdr is not needed: the
+user opens the implement session, and `relay review` runs the reviewer as one
+command per round (`codex exec`). `RELAY_MODE=exec` in the settings or
+`relay start --exec` chooses it. Where a step below speaks of a tab, exec mode
+means that session, or for the reviewer its output in `.relay/review-N.log`.
+
 Every command below is `bash ${CLAUDE_SKILL_DIR}/scripts/relay <command>`,
 written as `relay <command>`.
 
@@ -66,11 +73,13 @@ Follow the section its first word names. With no arguments, follow **handoff**.
    and the reviewer test the work. This step only makes sure the commands
    are able to, so it builds and rehearses nothing.
 3. Run `relay start`. When the user named the terminals to use, add
-   `--implementer <terminal>` and `--reviewer <terminal>`.
+   `--implementer <terminal>` and `--reviewer <terminal>`. When the user asked
+   for exec mode, or for a loop without herdr, add `--exec`.
 4. Tell the user in three lines or fewer what `relay start` printed, and in
    one more line the assumptions you marked `assumed`, so they can correct
    them. When `relay start` fails, give its message as it is and stop.
-   `relay doctor` shows what this setup is missing.
+   `relay doctor` shows what this setup is missing. In exec mode, also tell
+   them to type `/relay build` in a new Claude Code session in this folder.
 5. Run `relay wait` with the Bash tool's `run_in_background` set, then end
    your turn. The loop runs in the other tabs: do not implement, and do not
    watch them. The output of `relay wait` arrives as a new turn when the loop
@@ -141,5 +150,5 @@ stay, and so does one that is busy.
 
 ## doctor
 
-Run `relay doctor` and report every line it prints that is not `ok`, then its
+Run `relay doctor`, with `--exec` when the user asks about exec mode, and report every line it prints that is not `ok`, then its
 last line. It checks this machine and this tab and changes nothing.
