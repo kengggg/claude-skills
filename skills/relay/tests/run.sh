@@ -1227,6 +1227,122 @@ test_doctor_says_whether_the_terminal_id_is_this_conversations() {
   has "$out" "in the background"; has "$out" 'herdr app tab: "#7 Foo - Design"'; has "$out" "relay: ready"
 }
 
+# ---- exec mode ------------------------------------------------------------------
+
+exec_loop() { # <what the reviewer does, in sh>: a handoff in exec mode, claimed by S, on a PATH without hc
+  new_repo; spec; PATH=$TMP/nohc:/usr/bin:/bin; unset HC_TERMINAL_ID
+  X=$TMP/x$N; mkdir -p "$X"
+  reviewer_does "$1"
+  export RELAY_SHELL=/bin/sh RELAY_EXEC_CMD="$X/codex exec"
+  relay start --exec >"$X/start" 2>&1 || no "start failed: $(cat "$X/start")"
+  CLAUDE_CODE_SESSION_ID=S relay claim >/dev/null 2>&1 || no "claim failed"
+}
+
+reviewer_does() { # <sh code>: it can use $n, the round, and "says PASS" or "says FAIL"
+  cat >"$X/codex" <<'EOF'
+#!/bin/sh
+X=${0%/*}
+echo "$*" >>"$X/args"; echo "${HC_TERMINAL_ID:-none}" >>"$X/env"
+n=$(sed -n -E 's/.*Write the review to .relay\/review-([0-9]+)\.md.*/\1/p')
+echo "--------"; echo "session id: 0000-$n"; echo "--------"
+says() { printf 'checked\n\nVERDICT: %s\n' "$1" >".relay/review-$n.md"; }
+EOF
+  printf '%s\n' "$1" >>"$X/codex"; chmod +x "$X/codex"
+}
+
+runs() { wc -l <"$X/args" | tr -d ' '; }   # how often the reviewer was started
+running() { # <process>: it has not ended. In a container an ended one can stay listed, in state Z
+  if [ -d /proc/self ]; then grep -qE '^State:[[:space:]]+[^ZX]' "/proc/$1/status" 2>/dev/null; else kill -0 "$1" 2>/dev/null; fi
+}
+
+test_exec_loop_runs_without_hc_and_keeps_the_conversation() {
+  exec_loop "says FAIL"
+  isnt command -v hc; has "$(cat "$X/start")" "the user types /relay build"
+  eq "$(gate "$(hook S)")" 2 "gate before the first review"
+  out=$(HC_TERMINAL_ID=t9 relay review); eq $? 0 "exit, round 1"; has "$out" "round 1 of 5, VERDICT: FAIL"
+  eq "$(cat "$X/env")" none "the terminal id the reviewer sees"
+  eq "$(gate "$(hook S)")" 2 "gate on FAIL"
+  out=$(relay review 2>&1); eq $? 2 "exit with no response file"
+  echo "1: fixed" >.relay/response-1.md; reviewer_does "says PASS"
+  out=$(relay review); eq $? 0 "exit, round 2"; has "$out" "round 2 of 5, VERDICT: PASS"
+  eq "$(cat "$X/args")" "$(printf 'exec -\nexec resume 0000-1 -')" "how the reviewer was started"
+  has "$(cat .relay/request-2.md)" "reply to round 1 is .relay/response-1.md"
+  eq "$(gate "$(hook S)")" 0 "gate on PASS"
+  echo "all done" >.relay/report.md
+  out=$(relay wait); eq $? 0 "exit of wait"; has "$out" "all done"; hasnt "$out" "relay close"
+  has "$(relay close)" "nothing to close"
+}
+
+test_exec_waits_until_the_reviewer_has_ended() {
+  exec_loop 'says PASS; sleep 2; echo ended >"$X/ended"'
+  relay review >/dev/null; eq $? 0 exit; is test -s "$X/ended"
+}
+
+test_exec_tries_once_more_then_needs_a_person_then_can_be_run_again() {
+  exec_loop "echo it broke"
+  out=$(relay review 2>&1); eq $? 4 exit; eq "$(runs)" 2 "reviewer runs"
+  has "$out" "it broke"; has "$out" "look at that log"; is test -s .relay/needs-human
+  eq "$(tail -1 "$X/args")" "exec -" "the second try starts a new conversation"
+  out=$(relay wait); eq $? 4 "exit of wait"; has "$out" ".relay/review-1.log"
+  reviewer_does "says PASS"
+  out=$(relay review); eq $? 0 "exit once it is repaired"; has "$out" "round 1 of 5, VERDICT: PASS"
+}
+
+test_exec_stop_ends_the_reviewer_and_what_it_started() {
+  exec_loop 'sleep 60 & echo $! >"$X/kid"; wait'
+  relay review >"$TMP/a.out" 2>&1 & P=$!
+  until_there "$X/kid"; sleep 0.3; kid=$(cat "$X/kid")
+  is running "$kid"; has "$(relay status)" "exec:reviewer (working)"
+  relay stop >/dev/null; wait "$P"; eq $? 2 "exit of the waiting review"
+  isnt running "$kid"; has "$(relay status)" "exec:reviewer (idle)"
+}
+
+test_exec_a_review_that_is_ended_takes_its_reviewer_along_and_can_go_on() {
+  exec_loop '[ -e "$X/go" ] || sleep 60; says PASS'
+  "$BASH" "$RELAY_SH" review >"$TMP/a.out" 2>&1 & P=$!
+  until_there "$X/args"; sleep 0.3; kill "$P"; wait "$P" 2>/dev/null
+  has "$(relay status)" "exec:reviewer (idle)"
+  eq "$(gate "$(hook S)")" 2 "gate with nothing waiting"
+  : >"$X/go"; out=$(relay review); eq $? 0 exit; has "$out" "round 1 of 5, VERDICT: PASS"; eq "$(runs)" 2 "reviewer runs"
+}
+
+test_exec_an_ended_reviewer_that_is_still_listed_counts_as_ended() {
+  exec_loop "says PASS"
+  "$BASH" -c 'sleep 0.5 & echo $! >"$1"; exec sleep 6' _ "$X/z" & P=$!     # sleep never collects its child
+  until_there "$X/z"; sleep 0.1; z=$(cat "$X/z")
+  if [ -r "/proc/$z/stat" ]; then t=$(sed 's/.*) //' "/proc/$z/stat" | cut -d' ' -f20)
+  else t=$(ps -o lstart= -p "$z" | tr -s ' ' | sed 's/^ //; s/ $//'); fi
+  printf '%s\n%s\n' "$z" "$t" >.relay/reviewer.pid
+  has "$(relay status)" "exec:reviewer (working)"
+  sleep 1; is kill -0 "$z"; has "$(relay status)" "exec:reviewer (idle)"
+  kill "$P"; wait "$P" 2>/dev/null
+}
+
+test_exec_two_callers_start_one_reviewer() {
+  exec_loop "sleep 1; says PASS"
+  relay review >"$TMP/a.out" 2>&1 & A=$!; relay review >"$TMP/b.out" 2>&1 & B=$!
+  wait "$A"; eq $? 0 "exit, first"; wait "$B"; eq $? 0 "exit, second"; eq "$(runs)" 1 "reviewer runs"
+}
+
+test_exec_a_new_handoff_ends_the_old_reviewer_and_can_change_the_mode() {
+  exec_loop "sleep 60"
+  relay review >"$TMP/a.out" 2>&1 & P=$!
+  until_there "$X/args"; sleep 0.3
+  relay start --exec >/dev/null 2>&1; eq $? 0 "exit of start"; wait "$P"; eq $? 2 "exit of the old review"
+  has "$(relay status)" "exec:reviewer (idle)"; is test -s "$(ls .relay/history/*/request-1.md)"
+  PATH=$SEALED; export HC_TERMINAL_ID=t1; term t2 idle; term t3 idle
+  relay start --no-kick --implementer t2 --reviewer t3 >/dev/null 2>&1; eq $? 0 "exit of start in herdr mode"
+  eq "$(cat .relay/reviewer)" t3 reviewer
+}
+
+test_exec_start_and_doctor_name_a_missing_reviewer() {
+  new_repo; spec; PATH=$TMP/nohc:/usr/bin:/bin; export RELAY_SHELL=/bin/sh RELAY_MODE=exec RELAY_EXEC_CMD=no-such-reviewer
+  out=$(relay start 2>&1); eq $? 2 "exit of start"; has "$out" "no-such-reviewer was not found"; isnt test -e .relay/log
+  out=$(relay doctor 2>&1); eq $? 2 "exit of doctor"; has "$out" "no-such-reviewer was not found"
+  out=$(RELAY_EXEC_CMD=cat relay doctor 2>&1); eq $? 0 "exit of doctor when ready"; has "$out" "relay: ready"
+  out=$(RELAY_MODE=tmux relay start 2>&1); eq $? 2 "exit with an unknown mode"; has "$out" "herdr or exec"
+}
+
 # ---- what relay changes ---------------------------------------------------------
 
 files() { # every path and checksum that relay may not change

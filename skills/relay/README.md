@@ -140,6 +140,35 @@ the check passes.
 
 A tab that is reused keeps its conversation. Relay never clears a session.
 
+## Exec mode: without herdr
+
+With `RELAY_MODE=exec`, or `/relay handoff` with "in exec mode", relay uses no
+tabs and needs neither herdr nor `hc`. This suits Claude Code sessions outside
+herdr.
+
+1. Type `/relay handoff` in the design session. It writes the spec and waits.
+2. Type `/relay build` in a second Claude Code session in the same folder.
+
+From there the loop is the same: the same spec, rounds, cap, pauses and Stop
+hook. `relay review` starts the reviewer as one command per round, with the
+request on its standard input. Codex goes on with its conversation from round
+to round. When the command ends without a verdict, relay starts it once more
+in a new conversation, and then asks for a person.
+
+What differs from herdr mode:
+
+- The reviewer cannot ask you anything, and you cannot type to it. Follow it
+  with `tail -f .relay/review-N.log`.
+- `relay stop`, a new handoff, or the end of the `relay review` that started
+  the reviewer ends it. Running `relay review` again starts that round again.
+- Relay cannot see the implement session, so `relay wait` does not notice when
+  that session is closed or sits at a prompt.
+- A reviewer that hangs is never given up on. End the loop with `relay stop`.
+- `RELAY_REVIEW_CMD` does not apply. Put the reviewer's model and effort in
+  `RELAY_EXEC_CMD`.
+
+`relay doctor --exec` checks the setup.
+
 ## Settings
 
 Settings live in `~/.config/relay/config` (`$XDG_CONFIG_HOME/relay/config`
@@ -157,6 +186,8 @@ RELAY_MAX_ROUNDS=4
 |---|---|---|
 | `RELAY_IMPL_CMD` | `claude` | Command that starts a new implementer |
 | `RELAY_REVIEW_CMD` | `codex --no-daemon -s workspace-write` | Command that starts a new reviewer |
+| `RELAY_MODE` | `herdr` | `herdr` or `exec`. `relay start --herdr` and `--exec` win over it. |
+| `RELAY_EXEC_CMD` | `codex exec -s workspace-write` | Command that runs the reviewer in exec mode. Any other than `codex` gets no arguments added and a new conversation each round. |
 | `RELAY_MAX_ROUNDS` | `5` | Review rounds before the loop gives up |
 | `RELAY_TIMEOUT` | `3600` | Seconds one `relay review` waits, in all, on a reviewer that is not working (at a prompt, silent, or idle without a verdict) before it asks for a person. Time the reviewer spends working does not count. |
 | `RELAY_GRACE` | `30` | Seconds an idle reviewer gets before it is asked once more |
@@ -250,6 +281,7 @@ Four mechanisms keep it running with nobody typing:
 | `review-N.md` | The review. Its last line is the verdict. |
 | `response-N.md` | The implementer's reply to review N, required before round N+1 |
 | `paused`, `needs-human`, `stopped` | Why the loop is resting |
+| `request-N.md`, `review-N.log`, `reviewer.pid` | Exec mode only: what the reviewer was asked, what it printed, and its process |
 | `lock` | A link to the process that holds it, for a moment, while `relay start` begins a handoff, `relay stop` ends the loop, or `relay review` sends, reminds or reports, so they never overlap. Only its holder removes it. |
 | `log` | One line per event. A handoff's first line carries a random id. `relay review` uses a handoff only once its line `start: implementer …` shows both terminals recorded, and a review from an earlier handoff stops when it sees a newer one. |
 | `report.md` | The implementer's final report, written when the loop ends. `relay wait` shows it to the design tab. |
