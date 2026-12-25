@@ -1391,6 +1391,15 @@ test_spec_at_the_cap_is_for_the_user_to_decide() {
   out=$(relay start --exec --accept-spec); eq $? 0 "exit when the user accepts it"; has "$out" "without a passing review"
 }
 
+test_spec_review_of_an_earlier_task_is_not_shown_for_a_herdr_loop() {
+  spec_repo "says PASS"; relay spec >/dev/null; relay start --exec >/dev/null 2>&1
+  has "$(relay status)" "spec review: round 1"
+  PATH=$SEALED; export HC_TERMINAL_ID=t1; term t2 idle; term t3 idle; echo "another task" >.relay/GOAL.md
+  touch -t 202001010000 .relay/spec/log
+  relay start --no-kick --implementer t2 --reviewer t3 >/dev/null 2>&1; eq $? 0 "exit of start in herdr mode"
+  hasnt "$(relay status)" "spec review"
+}
+
 test_spec_review_ends_with_relay_stop_and_can_start_over() {
   spec_repo '[ -e "$X/go" ] || sleep 60; says PASS'
   relay spec >"$TMP/a.out" 2>&1 & P=$!
