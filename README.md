@@ -4,7 +4,7 @@ Custom skills for Claude Code, shared for reuse.
 
 | Skill | Description |
 |---|---|
-| [`relay`](skills/relay/) | Run an implement and review loop between Claude Code and Codex in herdr tabs. Needs herdr-core (`hc`). |
+| [`relay`](skills/relay/) | Run an implement and review loop between Claude Code and Codex in herdr tabs, or in one Claude Code session without herdr. |
 
 ## Install
 

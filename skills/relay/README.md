@@ -1,6 +1,7 @@
 # relay
 
-An implement and review loop between two coding agents in herdr tabs.
+An implement and review loop between two coding agents, in herdr tabs or in a
+Claude Code session without herdr.
 
 You design a feature with Claude Code in one tab and type `/relay handoff`.
 An implement tab (Claude Code) builds it to a written spec, a review tab
@@ -12,15 +13,19 @@ Relay is a Claude Code skill plus one bash script. It uses the two CLIs as
 they are, on your own subscriptions. There is no server, no API key and no
 other harness.
 
+There are two modes. **Herdr mode** is the default and is what this README
+describes unless it says otherwise. **[Exec mode](#exec-mode-without-herdr)**
+needs no herdr, and can also review the spec before anything is built.
+
 ## Requirements
 
 | Need | Notes |
 |---|---|
-| herdr-core (`hc`) | Runs the terminals. Tested with hc 0.1.22 and 0.1.23. |
+| herdr-core (`hc`) | Herdr mode only. Runs the terminals. Tested with hc 0.1.22 and 0.1.23. |
 | Claude Code | The design tab and the implement tab. Tested with 2.1.333 to 2.1.348. |
 | A reviewer CLI | Codex by default, tested with codex-cli 0.172.0 to 0.177.4. |
 | `git`, `jq`, `bash` 3.2 or later | The bash and jq that macOS ships are enough. |
-| Agents that report status to hc | See [Status reports](#status-reports). |
+| Agents that report status to hc | Herdr mode only. See [Status reports](#status-reports). |
 
 The full loop has been run on macOS only. The script's tests also pass on
 Debian and Alpine Linux, but no live loop has been run there.
@@ -161,11 +166,41 @@ in a new conversation, and then asks for a person.
 starts it by itself where the project's or repository's instructions say that
 changes go through relay. You approve the spec and the result:
 
+```mermaid
+stateDiagram-v2
+    state "Writing the spec" as Spec
+    state "Spec review (3 rounds)" as SpecReview
+    state "Waiting for your approval" as Approval
+    state "Building" as Build
+    state "Change review (5 rounds)" as Review
+    state "Paused: a question for you" as Paused
+    state "Needs you" as SpecPerson
+    state "Needs you" as Person
+    state "Your tests (outside relay)" as Tests
+    state "You check the result" as Check
+
+    [*] --> Spec
+    Spec --> SpecReview: relay spec
+    SpecReview --> Spec: FAIL
+    SpecReview --> Approval: PASS
+    SpecReview --> SpecPerson: cap, or no verdict
+    Approval --> Spec: you change it
+    Approval --> Build: you approve
+    Build --> Paused: relay pause
+    Paused --> Build: you answer
+    Build --> Review: relay review
+    Review --> Build: FAIL
+    Review --> Tests: PASS
+    Review --> Person: cap, or no verdict
+    Tests --> Build: a test fails
+    Tests --> Check: tests pass
+    Check --> [*]
 ```
-spec -> spec review -> you approve -> build -> review -> tests -> you check
-           ^ FAIL |                     ^ FAIL |
-           +------+                     +------+
-```
+
+`relay stop` ends the loop in any state. Relay itself ends at the PASS of the
+change review. What follows, such as tests and a pull request, is what the
+project's instructions say. A fix made after that PASS goes through the change
+review again.
 
 `relay spec` has the reviewer check `.relay/GOAL.md` before anything is built,
 for up to `RELAY_SPEC_ROUNDS` rounds. Its files are in `.relay/spec/`. In exec
@@ -300,6 +335,7 @@ Four mechanisms keep it running with nobody typing:
 | `response-N.md` | The implementer's reply to review N, required before round N+1 |
 | `paused`, `needs-human`, `stopped` | Why the loop is resting |
 | `request-N.md`, `review-N.log`, `reviewer.pid` | Exec mode only: what the reviewer was asked, what it printed, and its process |
+| `spec/`, `spec-passed` | The review of the spec: its own rounds, with the same files as above, and the checksum of the spec that passed |
 | `lock` | A link to the process that holds it, for a moment, while `relay start` begins a handoff, `relay stop` ends the loop, or `relay review` sends, reminds or reports, so they never overlap. Only its holder removes it. |
 | `log` | One line per event. A handoff's first line carries a random id. `relay review` uses a handoff only once its line `start: implementer …` shows both terminals recorded, and a review from an earlier handoff stops when it sees a newer one. |
 | `report.md` | The implementer's final report, written when the loop ends. `relay wait` shows it to the design tab. |
@@ -318,6 +354,7 @@ never writes them.
 
 | Command | Run by | Does |
 |---|---|---|
+| `relay spec [--new]` | the session that wrote the spec | Has the reviewer check the spec, or waits on that review. `--new` starts it over. |
 | `relay start` | design tab | Records the handoff, finds or starts the agents, kicks the implementer |
 | `relay claim` | implement tab | Makes this Claude Code session the owner of the loop |
 | `relay review` | implement tab | Opens the next round or waits on the open one, prints the review |
@@ -328,7 +365,7 @@ never writes them.
 | `relay status`, `relay who`, `relay doctor` | anyone | Read-only reports |
 | `relay tab <terminal> <name>` | anyone | Puts an hc terminal in a new tab of this space |
 
-`relay review` exits 0 with a verdict, 2 on a setup error or when the loop
+`relay review` and `relay spec` exit 0 with a verdict, 2 on a setup error or when the loop
 was stopped or handed off again, 3 at the round cap, and 4 when a person is
 needed. `relay wait` uses the same codes: 0 for a pass, 3 at the round cap, 4
 when a person is needed, 2 when the loop was stopped or handed off again.
@@ -372,6 +409,7 @@ supported: the review request is never sent.
 | `round N is no longer open` | Another `relay review` could not send round N and withdrew it | Run `relay review` again |
 | `write .relay/response-N.md first` | The implementer asked for a review without answering the last one | Nothing. It writes the reply and asks again. |
 | `round cap reached` | Still FAIL after the last round | Read the final report and decide |
+| `this .relay/GOAL.md has not passed a spec review` | Exec mode: the spec was never reviewed, or was changed after its PASS | Nothing. Claude runs `relay spec`. To build it as it is, tell Claude you accept the spec. |
 | `could not be placed in a tab` | The terminal runs, but the app layout could not be changed | `hc attach <terminal>` |
 | `could not start the implementer` or `the reviewer` | hc refused to start the terminal. Its own reason follows the command. | Fix what hc names, then hand off again |
 | `Claude Code runs this conversation in the background, where HC_TERMINAL_ID (…) does not say which tab it is in` | No terminal carries the conversation's name in its title, or more than one does, and Claude Code's records do not name one tab either. Nothing was done. | Open a shell pane in the conversation's tab and run the command relay printed. The conversation can go on from there: `relay wait` needs no tab. |
