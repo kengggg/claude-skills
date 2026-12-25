@@ -155,6 +155,23 @@ request on its standard input. Codex goes on with its conversation from round
 to round. When the command ends without a verdict, relay starts it once more
 in a new conversation, and then asks for a person.
 
+### One session, no commands
+
+`/relay run <task>` does the design and the build in one session. Claude also
+starts it by itself where the project's or repository's instructions say that
+changes go through relay. You approve the spec and the result:
+
+```
+spec -> spec review -> you approve -> build -> review -> tests -> you check
+           ^ FAIL |                     ^ FAIL |
+           +------+                     +------+
+```
+
+`relay spec` has the reviewer check `.relay/GOAL.md` before anything is built,
+for up to `RELAY_SPEC_ROUNDS` rounds. Its files are in `.relay/spec/`. In exec
+mode `relay start` refuses a spec that has not passed, or that was changed
+since, unless it is given `--accept-spec`.
+
 What differs from herdr mode:
 
 - The reviewer cannot ask you anything, and you cannot type to it. Follow it
@@ -188,6 +205,7 @@ RELAY_MAX_ROUNDS=4
 | `RELAY_REVIEW_CMD` | `codex --no-daemon -s workspace-write` | Command that starts a new reviewer |
 | `RELAY_MODE` | `herdr` | `herdr` or `exec`. `relay start --herdr` and `--exec` win over it. |
 | `RELAY_EXEC_CMD` | `codex exec -s workspace-write` | Command that runs the reviewer in exec mode. Any other than `codex` gets no arguments added and a new conversation each round. |
+| `RELAY_SPEC_ROUNDS` | `3` | Rounds `relay spec` gives a spec before you decide. |
 | `RELAY_MAX_ROUNDS` | `5` | Review rounds before the loop gives up |
 | `RELAY_TIMEOUT` | `3600` | Seconds one `relay review` waits, in all, on a reviewer that is not working (at a prompt, silent, or idle without a verdict) before it asks for a person. Time the reviewer spends working does not count. |
 | `RELAY_GRACE` | `30` | Seconds an idle reviewer gets before it is asked once more |
