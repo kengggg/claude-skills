@@ -31,6 +31,7 @@ POLL=$(conf RELAY_POLL 3)                           # seconds between looks at t
 case $POLL in '' | *[!0-9.]*) POLL=3 ;; esac
 IMPL_CMD=$(conf RELAY_IMPL_CMD 'claude')
 REVIEW_CMD=$(conf RELAY_REVIEW_CMD 'codex --no-daemon -s workspace-write')   # hc needs codex to run with --no-daemon
+SPEC_MAX=$(num "$(conf RELAY_SPEC_ROUNDS 3)" 3)      # review rounds a spec gets before a person decides
 MODE=$(conf RELAY_MODE herdr)                       # herdr: agents in tabs. exec: no tabs, the reviewer is one command per round
 EXEC_CMD=$(conf RELAY_EXEC_CMD 'codex exec -s workspace-write')   # the reviewer in exec mode; reads its request on stdin
 RUN_SHELL=$(conf RELAY_SHELL "${SHELL:-/bin/sh}")   # agents start through it as a login shell, to get the user's PATH
@@ -52,8 +53,14 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found on PATH"; }
 
 repo() {
   R=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
-  D=$R/.relay
+  RD=.relay$SUB     # the same folder, as messages and requests name it
+  D=$R/$RD
 }
+SUB=""              # /spec while the spec itself is reviewed: its rounds have a folder of their own
+CMD="relay review"  # the command that waits on the current round
+
+# The spec as it is now, to tell whether it is still the one that was reviewed.
+goal_sum() { cksum <"$R/.relay/GOAL.md" 2>/dev/null; }
 
 # The cap and timeout chosen at handoff hold in every tab, whatever its environment.
 load_cfg() {
@@ -410,10 +417,13 @@ verdict() {
 
 ask_reviewer() { # <round> [again]
   local n=$1 msg prev=$(($1 - 1))
-  msg="relay review, round $n of $MAX. Follow .relay/REVIEWER.md. The spec is .relay/GOAL.md and the change is everything since commit $BASE, uncommitted and untracked files included."
-  [ "$n" -gt 1 ] && msg="$msg The implementer's reply to round $prev is .relay/response-$prev.md."
-  msg="$msg Write the review to .relay/review-$n.md and end it with the line VERDICT: PASS or VERDICT: FAIL."
-  [ "${2:-}" = again ] && msg="Reminder, .relay/review-$n.md still has no final VERDICT line. $msg"
+  if [ -n "$SUB" ]; then
+    msg="relay spec review, round $n of $MAX. Follow $RD/REVIEWER.md. The spec is .relay/GOAL.md. Nothing has been built from it yet."
+    [ "${2:-}" = again ] || goal_sum >"$D/goal-$n"
+  else msg="relay review, round $n of $MAX. Follow $RD/REVIEWER.md. The spec is .relay/GOAL.md and the change is everything since commit $BASE, uncommitted and untracked files included."; fi
+  [ "$n" -gt 1 ] && msg="$msg The $([ -n "$SUB" ] && echo author || echo implementer)'s reply to round $prev is $RD/response-$prev.md."
+  msg="$msg Write the review to $RD/review-$n.md and end it with the line VERDICT: PASS or VERDICT: FAIL."
+  [ "${2:-}" = again ] && msg="Reminder, $RD/review-$n.md still has no final VERDICT line. $msg"
   if is_exec; then start_exec "$n" "$msg" "${2:-}"; else hc send "$REV" "$msg" >/dev/null 2>&1; fi
 }
 
@@ -476,8 +486,8 @@ own() { lock; alive; }
 
 # A wait ends with its loop: relay stop, or a new handoff.
 alive() {
-  [ ! -e "$D/stopped" ] || die "the loop is stopped (relay stop), so relay review sends nothing and waits for nothing. Tell the user, then stop. Typing /relay build in the implement tab picks the loop up again"
-  [ "$(handoff)" = "$H" ] || die "a new handoff (relay start) has replaced the loop this relay review was for. It stops here and sends nothing more. Run relay status to see the loop as it is now"
+  [ ! -e "$D/stopped" ] || die "the loop is stopped (relay stop), so $CMD sends nothing and waits for nothing. Tell the user, then stop. Typing /relay build in the implement tab picks the loop up again"
+  [ "$(handoff)" = "$H" ] || die "a new handoff (relay start) has replaced the loop this $CMD was for. It stops here and sends nothing more. Run relay status to see the loop as it is now"
 }
 
 need_person() { # <round> <what happened> <what running relay review again does>: record why, exit 4
@@ -486,8 +496,8 @@ need_person() { # <round> <what happened> <what running relay review again does>
   log "round $1: $2, $WHY"
   say "$2: $WHY."
   [ "$WAITED" -lt "$TIMEOUT" ] || say "This call has waited ${TIMEOUT}s in all on a reviewer that was not working, which is the limit. Time it spends working does not count."
-  is_exec && say "The end of the reviewer's output, .relay/review-$1.log:" && tail -n 5 "$D/review-$1.log" 2>/dev/null
-  say "A person needs to look at $(is_exec && echo "that log" || echo "the review tab"). Tell the user in one line and stop. Running relay review again $3."
+  is_exec && say "The end of the reviewer's output, $RD/review-$1.log:" && tail -n 5 "$D/review-$1.log" 2>/dev/null
+  say "A person needs to look at $(is_exec && echo "that log" || echo "the review tab"). Tell the user in one line and stop. Running $CMD again $3."
   exit 4
 }
 
@@ -498,7 +508,7 @@ wait_verdict() {
   while :; do
     look    # before the file: a reviewer writes its review, then ends its turn
     alive
-    [ -e "$D/round-$n.sent" ] || die "round $n is no longer open: its request could not be sent. Run relay review again to send it"
+    [ -e "$D/round-$n.sent" ] || die "round $n is no longer open: its request could not be sent. Run $CMD again to send it"
     # In exec mode the reviewer ends by itself after its verdict: let it, so
     # that its conversation is whole when the next round goes on with it.
     [ -n "$(verdict "$f")" ] && { ! is_exec || [ "$S" != working ]; } && return 0
@@ -525,7 +535,7 @@ wait_verdict() {
             ask_reviewer "$n" again
             idle=""
           elif [ $((SECONDS - idle)) -ge $((GRACE * 4)) ]; then
-            WHY="reviewer $REV finished twice without writing a verdict to .relay/review-$n.md"
+            WHY="reviewer $REV finished twice without writing a verdict to $RD/review-$n.md"
             return 4
           fi
           unlock
@@ -537,15 +547,34 @@ wait_verdict() {
   done
 }
 
+report_spec() { # <round> <PASS|FAIL>: the next step after a review of the spec; exit 0 or 3
+  if [ "$2" = PASS ]; then
+    if [ "$(cat "$D/goal-$1" 2>/dev/null)" != "$(goal_sum)" ]; then
+      echo "relay: .relay/GOAL.md was changed after the reviewer was asked, so this PASS is not for the spec as it is now. Run relay spec again."
+      exit 0
+    fi
+    cat "$D/goal-$1" >"$R/.relay/spec-passed"
+    echo "relay: the spec passed. Show the user the spec, with what the review changed in it and every open question, and ask them to approve it. Build nothing before they do. If they change it, run relay spec again."
+    exit 0
+  fi
+  if [ "$1" -ge "$MAX" ]; then
+    echo "relay: round cap reached ($MAX rounds, the spec is still FAIL). Do not ask for another review. Give the user the open findings and your recommendation, and stop. When they have settled them, run relay spec --new. When they want to build the spec as it is, run relay start --exec --accept-spec."
+    exit 3
+  fi
+  echo "relay: next: check each BLOCKER against the code and what the user said. Fix the spec or rebut the finding, and write $RD/response-$1.md, one line per finding. A finding only the user can settle goes to the user first. Then run relay spec again."
+  exit 0
+}
+
 report() { # <round>: print the review and the next step; exit 0 or 3
   local n=$1 v
   own
   v=$(verdict "$D/review-$n.md")
   log "round $n: VERDICT $v"
   echo "relay: round $n of $MAX, VERDICT: $v"
-  echo "----- .relay/review-$n.md -----"
+  echo "----- $RD/review-$n.md -----"
   cat "$D/review-$n.md"
   echo "-----"
+  [ -z "$SUB" ] || report_spec "$n" "$v"
   if [ "$v" = PASS ]; then
     echo "relay: the review passed. The loop is complete. Write your final report to .relay/report.md and give it to the user."
     exit 0
@@ -560,8 +589,54 @@ report() { # <round>: print the review and the next step; exit 0 or 3
 
 # ---- commands -------------------------------------------------------------
 
+hide() { # keep .relay/ out of git status, through the repository's own exclude file
+  local f
+  f=$(git -C "$R" rev-parse --git-path info/exclude)
+  case $f in /*) ;; *) f=$R/$f ;; esac
+  mkdir -p "$(dirname "$f")"
+  grep -qxF '.relay/' "$f" 2>/dev/null || { [ -z "$(tail -c 1 "$f" 2>/dev/null)" ] || echo; echo '.relay/'; } >>"$f"
+}
+
+# A review of the spec, before anything is built. It is a loop of its own in
+# .relay/spec, with the rounds, replies and re-asks of the review of a change.
+# The reviewer is always the exec command: there is nothing to watch in a tab.
+cmd_spec() {
+  local n v ts new=""
+  case ${1:-} in '') ;; --new) new=1 ;; *) die "spec: unknown option $1" ;; esac
+  need jq; repo
+  [ -s "$R/.relay/GOAL.md" ] || die "write the spec to $R/.relay/GOAL.md first"
+  git -C "$R" rev-parse --verify -q HEAD >/dev/null || die "the repository has no commit to use as a base"
+  has_exec || die "${EXEC_CMD%% *} was not found by $RUN_SHELL -lc, which is how relay would start: $EXEC_CMD"
+  hide
+  SUB=/spec; CMD="relay spec"; repo; mkdir -p "$D"
+  lock
+  n=$(latest_round); v=""; [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
+  # A review that was stopped is over, and so is one that passed a spec that
+  # has since been changed.
+  if [ -e "$D/stopped" ] || [ ! -s "$D/log" ] || { [ "$v" = PASS ] && [ "$(cat "$D/goal-$n" 2>/dev/null)" != "$(goal_sum)" ]; }; then new=1; fi
+  if [ -n "$new" ]; then
+    end_exec
+    ts=$R/.relay/history/$(date '+%Y%m%d-%H%M%S')-spec
+    [ ! -s "$D/log" ] || { mkdir -p "$ts" && find "$D" -type f -exec mv {} "$ts/" \; ; }
+    git -C "$R" rev-parse HEAD >"$D/base"
+    echo "$SPEC_MAX" >"$D/max"; echo "$TIMEOUT" >"$D/timeout"
+    echo "$EXEC_IMPL" >"$D/implementer"; echo "$EXEC_REV" >"$D/reviewer"
+    cp "$SKILL_DIR/spec-brief.md" "$D/REVIEWER.md"
+    log "start: handoff $(newid), base $(cut -c1-12 "$D/base"), cap $SPEC_MAX"
+    log "start: implementer $EXEC_IMPL, reviewer $EXEC_REV"
+  fi
+  unlock
+  cmd_review
+}
+
+# End a review of the spec that is still running.
+stop_spec() {
+  [ -s "$R/.relay/spec/log" ] || return 0
+  ( SUB=/spec; repo; lock; : >"$D/stopped"; end_exec; log "stopped" )
+}
+
 cmd_start() {
-  local kick=1 create=1 f ts name made="" impl rev pair cur
+  local accept="" kick=1 create=1 f ts name made="" impl rev pair cur
   IMPL=""; REV=""
   while [ $# -gt 0 ]; do
     case $1 in
@@ -571,6 +646,7 @@ cmd_start() {
       --no-create) create=0; shift ;;
       --exec) MODE=exec; shift ;;
       --herdr) MODE=herdr; shift ;;
+      --accept-spec) accept=1; shift ;;
       *) die "start: unknown option $1" ;;
     esac
   done
@@ -583,10 +659,11 @@ cmd_start() {
   [ -s "$D/GOAL.md" ] || die "write the spec to $D/GOAL.md first"
   git -C "$R" rev-parse --verify -q HEAD >/dev/null || die "the repository has no commit to use as a base"
 
-  f=$(git -C "$R" rev-parse --git-path info/exclude)
-  case $f in /*) ;; *) f=$R/$f ;; esac
-  mkdir -p "$(dirname "$f")"
-  grep -qxF '.relay/' "$f" 2>/dev/null || { [ -z "$(tail -c 1 "$f" 2>/dev/null)" ] || echo; echo '.relay/'; } >>"$f"
+  if [ "$MODE" = exec ] && [ -z "$accept" ] && [ "$(cat "$D/spec-passed" 2>/dev/null)" != "$(goal_sum)" ]; then
+    die "this .relay/GOAL.md has not passed a spec review, or was changed since. Run relay spec first. When the user wants to build it without one, add --accept-spec"
+  fi
+  hide
+  stop_spec
 
   # A new handoff starts at round 1. Its log line comes first: from that
   # moment a relay review or relay wait of the earlier handoff stops, and none
@@ -613,7 +690,8 @@ cmd_start() {
     say "reviewer: $EXEC_CMD, started once for each round"
     [ -z "$(git --no-optional-locks -C "$R" status --porcelain 2>/dev/null)" ] ||
       say "note: the working tree already has uncommitted changes; the reviewer will see them as part of this change"
-    say "not started yet: the user types /relay build in a new Claude Code session in $R"
+    [ -z "$accept" ] || { log "start: spec accepted without a passing review"; say "note: the spec was accepted without a passing review"; }
+    say "not started yet. To build in this session, run relay claim. To build in another, the user types /relay build in a new Claude Code session in $R"
     return 0
   fi
 
@@ -702,7 +780,7 @@ cmd_review() {
   H=$(handoff)   # read first: all read after it is its own, or alive stops the call
   [ "$H" != - ] || die "relay start is setting up a handoff, or stopped half way. relay review acts on no half-written loop: once relay start has finished, run relay review again. If it failed, run relay start again from the design tab"
   load_cfg
-  [ -s "$D/GOAL.md" ] && [ -s "$D/base" ] || die "no loop here. The design tab runs /relay handoff first"
+  [ -s "$R/.relay/GOAL.md" ] && [ -s "$D/base" ] || die "no loop here. The design tab runs /relay handoff first"
   BASE=$(cut -c1-12 "$D/base")
   REV=$(cat "$D/reviewer" 2>/dev/null)
   [ -n "$REV" ] || die "no reviewer recorded. Run relay start from the design tab"
@@ -721,7 +799,7 @@ cmd_review() {
     [ "$n" -lt "$MAX" ] || report "$n"      # FAIL at the cap: say so again, exit 3
     prev=$n; n=$((n + 1))
     [ "$prev" -eq 0 ] || [ -s "$D/response-$prev.md" ] ||
-      die "write .relay/response-$prev.md first: one line per finding of round $prev, fixed (how) or disputed (why)"
+      die "write $RD/response-$prev.md first: one line per finding of round $prev, fixed (how) or disputed (why)"
     [ "$(tstatus "$REV")" != gone ] || die "reviewer terminal $REV is gone. Run relay start from the design tab"
     # Type only into a reviewer that says it is free. While it is busy the
     # request waits, however long, so that it starts a turn of its own. While
@@ -834,6 +912,7 @@ cmd_pause() {
 
 cmd_stop() {
   repo; [ -d "$D" ] || die "no loop here"
+  stop_spec
   lock; : >"$D/stopped"; end_exec; rm -f "$D/session" "$D/paused"; log "stopped"
   say "loop released. Nothing holds this session any more, and a relay review that is waiting ends. Reviews so far stay in .relay/."
 }
@@ -984,6 +1063,13 @@ cmd_status() {
   local n v t
   repo; [ -d "$D" ] || die "no loop here (no .relay/ in $R)"
   load_cfg
+  if [ -s "$D/spec/log" ]; then
+    ( SUB=/spec; repo; load_cfg; n=$(latest_round); v=""
+      [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
+      [ "$v" != PASS ] || [ "$(cat "$D/goal-$n" 2>/dev/null)" = "$(goal_sum)" ] || v="PASS, but the spec has changed since"
+      say "spec review: round $n of $MAX, ${v:-no verdict yet} (reviewer $(tstatus "$EXEC_REV"))" )
+  fi
+  [ -s "$D/base" ] || { say "nothing handed off yet"; return 0; }
   n=$(latest_round); v=""
   [ "$n" -gt 0 ] && v=$(verdict "$D/review-$n.md")
   say "repo $R, base $(cut -c1-12 "$D/base" 2>/dev/null)"
@@ -1105,6 +1191,7 @@ cmd_doctor() {
 
 [ $# -eq 0 ] || CMDLINE=$(printf ' %q' "$@")
 case ${1:-} in
+  spec) shift; cmd_spec "$@" ;;
   start) shift; cmd_start "$@" ;;
   tab) shift; cmd_tab "$@" ;;
   who) cmd_who ;;
@@ -1118,5 +1205,5 @@ case ${1:-} in
   close) cmd_close ;;
   wait) shift; cmd_wait "$@" ;;
   status) cmd_status ;;
-  *) echo "usage: relay start [--exec | --herdr] [--implementer T] [--reviewer T] [--no-kick] [--no-create] | wait [--again] | claim | review | pause \"<question>\" | stop | close | status | who | doctor [--exec] | tab <terminal> <name>" >&2; exit 2 ;;
+  *) echo "usage: relay spec [--new] | start [--exec [--accept-spec] | --herdr] [--implementer T] [--reviewer T] [--no-kick] [--no-create] | wait [--again] | claim | review | pause \"<question>\" | stop | close | status | who | doctor [--exec] | tab <terminal> <name>" >&2; exit 2 ;;
 esac

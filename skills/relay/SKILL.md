@@ -1,8 +1,7 @@
 ---
 name: relay
-description: Use when the user types /relay in a herdr tab to hand a designed feature to the implement and review tabs, or when a session is told to run /relay build, or needs to pause, stop, check or close a relay loop.
-argument-hint: "handoff [notes] | build | status | close | doctor"
-disable-model-invocation: true
+description: Use when the user types /relay, when the project's or repository's instructions say that changes go through relay and you are about to write a spec or change code there, or when a relay loop has to be paused, stopped, checked or closed. Not for investigations, questions or issues that change no code.
+argument-hint: "run [task] | handoff [notes] | build | status | close | doctor"
 allowed-tools: Bash(bash ${CLAUDE_SKILL_DIR}/scripts/relay:*)
 hooks:
   Stop:
@@ -34,7 +33,42 @@ written as `relay <command>`.
 
 You were invoked with: `$ARGUMENTS`
 
-Follow the section its first word names. With no arguments, follow **handoff**.
+Follow the section its first word names. When you started this skill yourself,
+because the instructions say that changes go through relay, follow **run**.
+When the user typed /relay with no arguments, follow **handoff**.
+
+## run: one session takes the change from spec to finished
+
+You write the spec, build it and answer the reviews, all in this session. The
+reviewer is a separate agent. The user decides twice, on the spec and on the
+result, and types no relay command.
+
+1. Write `.relay/GOAL.md` as steps 1 and 2 of **handoff** say. Run
+   `relay status` first: a loop that is still open in this folder is someone's
+   work, so ask the user before you replace its spec.
+2. Run `relay spec` with the Bash tool's `run_in_background` set, then end
+   your turn. Its output arrives as a new turn. On `VERDICT: FAIL`, do what it
+   says and run it again. Ask the user first about a `USER DECISION`.
+3. When the spec has passed, show it to the user: the goal, the criteria, what
+   you assumed, what the review changed, and any open question with your
+   recommendation. Ask for their approval, and end your turn. Build nothing
+   before they approve. If they change the spec, go back to step 2.
+4. Run `relay start --exec`, then `relay claim`, and follow **build** from its
+   step 2.
+5. After `VERDICT: PASS`, do what the project's instructions put after the
+   review, such as cloud tests and a pull request. When that leads to any
+   change in the code, the pass no longer covers it: run `relay start --exec`,
+   `relay claim` and `relay review` again before you go on. Fix what a test
+   found without asking, unless the spec itself has to change.
+
+Never take a review over yourself, and do not give it to a subagent, unless
+the user asks for that in this task. When the reviewer cannot run, say so and
+wait.
+
+Tell the user where the work stands, in one or two lines each time: when the
+spec passed, when building starts, after each review round (the round, the
+verdict, how many findings, what you do next), and when the tests end. Use the
+session's own way to post a message or a checklist when it has one.
 
 ## handoff: you are the design tab
 

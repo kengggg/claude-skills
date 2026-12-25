@@ -1234,7 +1234,7 @@ exec_loop() { # <what the reviewer does, in sh>: a handoff in exec mode, claimed
   X=$TMP/x$N; mkdir -p "$X"
   reviewer_does "$1"
   export RELAY_SHELL=/bin/sh RELAY_EXEC_CMD="$X/codex exec"
-  relay start --exec >"$X/start" 2>&1 || no "start failed: $(cat "$X/start")"
+  relay start --exec --accept-spec >"$X/start" 2>&1 || no "start failed: $(cat "$X/start")"
   CLAUDE_CODE_SESSION_ID=S relay claim >/dev/null 2>&1 || no "claim failed"
 }
 
@@ -1243,9 +1243,10 @@ reviewer_does() { # <sh code>: it can use $n, the round, and "says PASS" or "say
 #!/bin/sh
 X=${0%/*}
 echo "$*" >>"$X/args"; echo "${HC_TERMINAL_ID:-none}" >>"$X/env"
-n=$(sed -n -E 's/.*Write the review to .relay\/review-([0-9]+)\.md.*/\1/p')
+n=$(sed -n -E 's/.*Write the review to .relay\/(spec\/)?review-([0-9]+)\.md.*/\1\2/p')
+case $n in spec/*) d=.relay/spec; n=${n#spec/} ;; *) d=.relay ;; esac
 echo "--------"; echo "session id: 0000-$n"; echo "--------"
-says() { printf 'checked\n\nVERDICT: %s\n' "$1" >".relay/review-$n.md"; }
+says() { printf 'checked\n\nVERDICT: %s\n' "$1" >"$d/review-$n.md"; }
 EOF
   printf '%s\n' "$1" >>"$X/codex"; chmod +x "$X/codex"
 }
@@ -1257,7 +1258,7 @@ running() { # <process>: it has not ended. In a container an ended one can stay 
 
 test_exec_loop_runs_without_hc_and_keeps_the_conversation() {
   exec_loop "says FAIL"
-  isnt command -v hc; has "$(cat "$X/start")" "the user types /relay build"
+  isnt command -v hc; has "$(cat "$X/start")" "run relay claim"
   eq "$(gate "$(hook S)")" 2 "gate before the first review"
   out=$(HC_TERMINAL_ID=t9 relay review); eq $? 0 "exit, round 1"; has "$out" "round 1 of 5, VERDICT: FAIL"
   eq "$(cat "$X/env")" none "the terminal id the reviewer sees"
@@ -1328,7 +1329,7 @@ test_exec_a_new_handoff_ends_the_old_reviewer_and_can_change_the_mode() {
   exec_loop "sleep 60"
   relay review >"$TMP/a.out" 2>&1 & P=$!
   until_there "$X/args"; sleep 0.3
-  relay start --exec >/dev/null 2>&1; eq $? 0 "exit of start"; wait "$P"; eq $? 2 "exit of the old review"
+  relay start --exec --accept-spec >/dev/null 2>&1; eq $? 0 "exit of start"; wait "$P"; eq $? 2 "exit of the old review"
   has "$(relay status)" "exec:reviewer (idle)"; is test -s "$(ls .relay/history/*/request-1.md)"
   PATH=$SEALED; export HC_TERMINAL_ID=t1; term t2 idle; term t3 idle
   relay start --no-kick --implementer t2 --reviewer t3 >/dev/null 2>&1; eq $? 0 "exit of start in herdr mode"
@@ -1341,6 +1342,62 @@ test_exec_start_and_doctor_name_a_missing_reviewer() {
   out=$(relay doctor 2>&1); eq $? 2 "exit of doctor"; has "$out" "no-such-reviewer was not found"
   out=$(RELAY_EXEC_CMD=cat relay doctor 2>&1); eq $? 0 "exit of doctor when ready"; has "$out" "relay: ready"
   out=$(RELAY_MODE=tmux relay start 2>&1); eq $? 2 "exit with an unknown mode"; has "$out" "herdr or exec"
+}
+
+# ---- the review of the spec -----------------------------------------------------
+
+spec_repo() { # <what the reviewer does, in sh>: a spec that nothing was built from yet, on a PATH without hc
+  new_repo; spec; PATH=$TMP/nohc:/usr/bin:/bin; unset HC_TERMINAL_ID
+  X=$TMP/x$N; mkdir -p "$X"; reviewer_does "$1"
+  export RELAY_SHELL=/bin/sh RELAY_EXEC_CMD="$X/codex exec"
+}
+
+test_spec_must_pass_before_the_handoff_and_again_once_changed() {
+  spec_repo "says FAIL"
+  out=$(relay start --exec 2>&1); eq $? 2 "exit of start with no spec review"; has "$out" "Run relay spec first"; isnt test -e .relay/log
+  out=$(relay spec); eq $? 0 "exit, round 1"; has "$out" "round 1 of 3, VERDICT: FAIL"; has "$out" ".relay/spec/response-1.md"
+  has "$(cat .relay/spec/request-1.md)" "Nothing has been built from it yet"
+  is grep -q "Spec reviewer brief" .relay/spec/REVIEWER.md; eq "$(git status --porcelain)" "" "git status"
+  relay start --exec >/dev/null 2>&1; eq $? 2 "exit of start after a FAIL"
+  out=$(relay spec 2>&1); eq $? 2 "exit with no response"; has "$out" ".relay/spec/response-1.md first"
+  echo "1: fixed" >.relay/spec/response-1.md; echo "in more detail" >>.relay/GOAL.md; reviewer_does "says PASS"
+  out=$(relay spec); eq $? 0 "exit, round 2"; has "$out" "the spec passed"; has "$out" "ask them to approve"
+  eq "$(tail -1 "$X/args")" "exec resume 0000-1 -" "the conversation goes on"
+  has "$(relay status)" "spec review: round 2 of 3, PASS"; has "$(relay status)" "nothing handed off yet"
+  echo "one more thing" >>.relay/GOAL.md
+  has "$(relay status)" "the spec has changed since"
+  relay start --exec >/dev/null 2>&1; eq $? 2 "exit of start with a changed spec"
+  out=$(relay spec); eq $? 0 "exit for the changed spec"; has "$out" "round 1 of 3, VERDICT: PASS"
+  is test -s "$(ls .relay/history/*-spec/review-2.md)"
+  relay start --exec >/dev/null 2>&1; eq $? 0 "exit of start"
+  CLAUDE_CODE_SESSION_ID=S relay claim >/dev/null
+  out=$(relay review); eq $? 0 "exit of the first review"; has "$out" "round 1 of 5, VERDICT: PASS"; has "$out" "The loop is complete"
+  eq "$(tail -1 "$X/args")" "exec -" "the review of the change is a new conversation"
+}
+
+test_spec_a_pass_is_not_for_a_spec_changed_meanwhile() {
+  spec_repo 'echo changed >>.relay/GOAL.md; says PASS'
+  out=$(relay spec); eq $? 0 exit; has "$out" "not for the spec as it is now"
+  relay start --exec >/dev/null 2>&1; eq $? 2 "exit of start"
+}
+
+test_spec_at_the_cap_is_for_the_user_to_decide() {
+  spec_repo "says FAIL"; export RELAY_SPEC_ROUNDS=1
+  out=$(relay spec); eq $? 3 "exit at the cap"; has "$out" "--accept-spec"
+  out=$(relay spec); eq $? 3 "exit when asked again"; eq "$(runs)" 1 "reviewer runs"
+  reviewer_does "says PASS"
+  out=$(relay spec --new); eq $? 0 "exit of a new review"; has "$out" "the spec passed"
+  reviewer_does "says FAIL"; echo more >>.relay/GOAL.md; relay spec >/dev/null
+  out=$(relay start --exec --accept-spec); eq $? 0 "exit when the user accepts it"; has "$out" "without a passing review"
+}
+
+test_spec_review_ends_with_relay_stop_and_can_start_over() {
+  spec_repo '[ -e "$X/go" ] || sleep 60; says PASS'
+  relay spec >"$TMP/a.out" 2>&1 & P=$!
+  until_there "$X/args"; sleep 0.3
+  relay stop >/dev/null; wait "$P"; eq $? 2 "exit of the waiting call"; has "$(cat "$TMP/a.out")" "so relay spec sends nothing"
+  has "$(relay status)" "(reviewer idle)"
+  : >"$X/go"; out=$(relay spec); eq $? 0 "exit when started over"; has "$out" "the spec passed"
 }
 
 # ---- what relay changes ---------------------------------------------------------
